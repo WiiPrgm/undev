@@ -1112,43 +1112,85 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
                     "  needs its driver: run 'python undev.py setup', then 'init' again.")
                 break
 
-    # 3. FPGAs: DI's own, and the shared EXI FPGA through Mr. EXI
+    # 3. FPGAs: DI's own, and the shared EXI FPGA through Mr. EXI.
+    # Each chip is looked up fresh right before use and given a few seconds to
+    # answer: on Windows a driver reattachment can still be restarting a chip.
+    def ready_dev(kind, wait):
+        end = time.time() + wait
+        seen = False
+        while True:
+            for d in find_devices():
+                x = FX2Device(d)
+                if _kind(x) == kind:
+                    seen = True
+                    if x.firmware_running:
+                        return x, True
+            if time.time() > end:
+                return None, seen
+            time.sleep(0.5)
+
     ok = True
     present = {}
-    for d in find_devices():
-        dev = FX2Device(d)
-        kind = _kind(dev)
-        if kind == "EXI TO USB" and not dev.firmware_running:
-            present[kind] = "program not running (optional; only needed for debug output)"
+    kinds = set(_kind(FX2Device(d)) for d in find_devices()) | set(loaded)
+    for kind in ("DI TO USB", "Mr. EXI", "EXI TO USB"):
+        if kind not in kinds:
             continue
-        present[kind] = "program running" if dev.firmware_running else "NO PROGRAM"
-        if not dev.firmware_running:
-            ok = False
+        optional = kind == "EXI TO USB"
+        dev, seen = ready_dev(kind, 2.0 if optional else 8.0)
+        if dev is None:
+            if not seen and kind not in loaded:
+                continue
+            if optional:
+                present[kind] = "program not running (optional; only needed for debug output)"
+            else:
+                present[kind] = "NO PROGRAM"
+                ok = False
             continue
-        if kind == "EXI TO USB":
+        present[kind] = "program running"
+        if optional:
             continue
         name = "DI FPGA" if kind == "DI TO USB" else "EXI FPGA"
-        dev.open()
-        try:
-            status = dev.vin(REQ_FPGA, FPGA_STATUS, 0, 1)[0]
-            if status and not force_fpga:
-                log("fpga   %-10s  %s status reads DONE (0x%02X): already configured, skipped\n"
-                    "       (if the NDEV still won't boot, run 'init --force-fpga')" % (kind, name, status))
-                present[kind] += ", " + name + " reported done"
-                continue
-            bit = fw.get("di_fpga" if kind == "DI TO USB" else "exi_fpga")
-            log("fpga   %-10s  loading %s (%d bytes)%s" % (
-                kind, name, len(bit), " [forced]" if status else ""))
+        bit = fw.get("di_fpga" if kind == "DI TO USB" else "exi_fpga")
+        for attempt in (1, 2):
             try:
-                dev.configure_fpga(bit)
-                log("       %s: DONE" % name)
-                present[kind] += ", " + name + " loaded"
+                dev.open()
+                try:
+                    status = dev.vin(REQ_FPGA, FPGA_STATUS, 0, 1)[0]
+                    if status and not force_fpga:
+                        log("fpga   %-10s  %s status reads DONE (0x%02X): already configured, skipped\n"
+                            "       (if the NDEV still won't boot, run 'init --force-fpga')"
+                            % (kind, name, status))
+                        present[kind] += ", " + name + " reported done"
+                        break
+                    log("fpga   %-10s  loading %s (%d bytes)%s" % (
+                        kind, name, len(bit), " [forced]" if status else ""))
+                    dev.configure_fpga(bit)
+                    log("       %s: DONE" % name)
+                    present[kind] += ", " + name + " loaded"
+                    break
+                finally:
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
             except RuntimeError as e:
                 log("ERROR: %s: %s" % (name, e))
                 present[kind] += ", " + name + " FAILED"
                 ok = False
-        finally:
-            dev.close()
+                break
+            except Exception as e:          # USB link reset under us
+                if attempt == 2:
+                    log("ERROR: %s: lost contact with %s (%s)" % (name, kind, e))
+                    present[kind] += ", " + name + " FAILED"
+                    ok = False
+                    break
+                log("       lost contact with %s (%s); finding it again" % (kind, e))
+                dev, _ = ready_dev(kind, 8.0)
+                if dev is None:
+                    log("ERROR: %s did not come back" % kind)
+                    present[kind] = "NO PROGRAM"
+                    ok = False
+                    break
 
     # 4. summary
     log("\nSummary:")
