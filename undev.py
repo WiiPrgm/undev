@@ -164,6 +164,7 @@ def _release(dev):
         pass
 
 
+UNDEV_VERSION = "2026-12-21.8"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".rvm", ".gcm", ".iso")
 
@@ -337,8 +338,9 @@ class FX2Device:
             try:
                 self.dev.ctrl_transfer(0xC0, REQ_SYSVER, 0, 0, 4, 1000)
                 self._running = True
-            except Exception:
+            except Exception as e:
                 self._running = False
+                self.probe_error = str(e)
             finally:
                 # WinUSB allows one open handle per device: don't keep this one,
                 # or the next lookup of the same chip can't talk to it.
@@ -1049,6 +1051,7 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
     """Download FX2 firmware where needed, wait for re-enumeration, then load FPGAs.
     Returns True if every connected function ended up ready."""
     log = print if verbose else (lambda *a: None)
+    log("undev %s" % UNDEV_VERSION)
     try:
         fw.check()
     except RuntimeError as e:
@@ -1131,16 +1134,28 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
     # 3. FPGAs: DI's own, and the shared EXI FPGA through Mr. EXI.
     # Each chip is looked up fresh right before use and given a few seconds to
     # answer: on Windows a driver reattachment can still be restarting a chip.
+    why = {}
+    reattach_left = [2]
+
     def ready_dev(kind, wait):
         end = time.time() + wait
         seen = False
+        start = time.time()
         while True:
+            seen_now = False
             for d in find_devices():
                 x = FX2Device(d)
                 if _kind(x) == kind:
-                    seen = True
+                    seen = seen_now = True
                     if x.firmware_running:
                         return x, True
+                    why[kind] = "present but doesn't answer (%s)" % getattr(x, "probe_error", "?")
+            if not seen_now:
+                why[kind] = "not visible to undev"
+                if (os.name == "nt" and reattach_left[0] and time.time() - start > 1.0
+                        and _win_reattach(log, "before %s's FPGA" % kind)):
+                    reattach_left[0] -= 1
+                    end = max(end, time.time() + 5.0)
             if time.time() > end:
                 return None, seen
             time.sleep(0.5)
@@ -1159,7 +1174,7 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
             if optional:
                 present[kind] = "program not running (optional; only needed for debug output)"
             else:
-                present[kind] = "NO PROGRAM"
+                present[kind] = "NO PROGRAM: %s" % why.get(kind, "unknown")
                 ok = False
             continue
         present[kind] = "program running"
@@ -1209,6 +1224,11 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
                     break
 
     # 4. summary
+    if not ok and os.name == "nt" and verbose:
+        try:
+            _win_report()
+        except Exception:
+            pass
     log("\nSummary:")
     for kind in ("DI TO USB", "Mr. EXI", "EXI TO USB"):
         missing = "DID NOT COME BACK after loading" if kind in loaded else "not connected"
