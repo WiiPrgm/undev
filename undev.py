@@ -156,6 +156,14 @@ _BLOBS = {
 }
 
 
+def _release(dev):
+    """Close pyusb's handle on a device (WinUSB allows only one at a time)."""
+    try:
+        _usb().util.dispose_resources(dev)
+    except Exception:
+        pass
+
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".rvm", ".gcm", ".iso")
 
@@ -331,6 +339,11 @@ class FX2Device:
                 self._running = True
             except Exception:
                 self._running = False
+            finally:
+                # WinUSB allows one open handle per device: don't keep this one,
+                # or the next lookup of the same chip can't talk to it.
+                if not self._claimed:
+                    _release(self.dev)
         return self._running
 
     @property
@@ -1077,6 +1090,9 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
             return False
         log("       written and verified, starting it")
         loaded.append(_kind(dev))
+        _release(dev.dev)
+    for dev in devs:          # drop every handle before looking the chips up again
+        _release(dev.dev)
 
     # 2. wait for the loaded chips to come back running their program
     if loaded:
