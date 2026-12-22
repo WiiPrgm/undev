@@ -165,14 +165,34 @@ class FirmwareStore:
         self._cache = {}
         # The driver folders may sit directly in drivers_dir or one level down
         # (e.g. <dir>/NDEV-20100303/ND-Drivers-...); newest package first.
-        self.roots = [drivers_dir]
+        # Also look next to undev.py itself, so a copy of the NDEV folder can sit
+        # inside the undev folder.
+        self.roots = []
+        here = os.path.dirname(os.path.abspath(__file__))
+        for base in (drivers_dir, here):
+            if base in self.roots:
+                continue
+            self.roots.append(base)
+            try:
+                subs = sorted((d for d in os.listdir(base) if d.upper().startswith("NDEV")),
+                              reverse=True)
+                self.roots += [os.path.join(base, d) for d in subs
+                               if os.path.isdir(os.path.join(base, d))]
+            except OSError:
+                pass
+
+    def check(self):
+        """Raise RuntimeError with a plain explanation if the firmware can't be found."""
         try:
-            subs = sorted((d for d in os.listdir(drivers_dir) if d.upper().startswith("NDEV")),
-                          reverse=True)
-            self.roots += [os.path.join(drivers_dir, d) for d in subs
-                           if os.path.isdir(os.path.join(drivers_dir, d))]
-        except OSError:
-            pass
+            for name in ("di_fx2", "exi_fx2_type1", "exi_fx2_type2", "di_fpga", "exi_fpga"):
+                self.get(name)
+        except RuntimeError as e:
+            raise RuntimeError(
+                "can't find the NDEV firmware in Nintendo's driver files.\n"
+                "  undev looked in:\n    " + "\n    ".join(self.roots) + "\n"
+                "  Put Nintendo's NDEV folder (e.g. NDEV-20100303) next to the undev folder\n"
+                "  or inside it, or run with  --drivers \"C:\\path\\to\\folder\"\n"
+                "  (details: %s)" % str(e).replace("\n", " "))
 
     def get(self, name):
         if name == "di_fpga":
@@ -988,6 +1008,11 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
     """Download FX2 firmware where needed, wait for re-enumeration, then load FPGAs.
     Returns True if every connected function ended up ready."""
     log = print if verbose else (lambda *a: None)
+    try:
+        fw.check()
+    except RuntimeError as e:
+        log("ERROR: %s" % e)
+        return False
     if os.name == "nt":
         _win_reattach(log, "before loading")
     devs = [FX2Device(d) for d in find_devices()]
@@ -1872,8 +1897,14 @@ def main():
     elif args.cmd == "init":
         if os.name == "nt" and _win_elevate_self():
             return
+        ok = False
         try:
             ok = bring_up(fw, force_fpga=args.force_fpga)
+        except Exception:
+            if not args.pause:
+                raise
+            import traceback
+            traceback.print_exc()   # show it before the window waits and closes
         finally:
             if args.pause:
                 input("\nPress Enter to close this window.")

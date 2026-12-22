@@ -32,8 +32,8 @@ output.
   `ND-Drivers-Win64-090710` / `ND-Drivers-070625` and checks it against known
   checksums. **No Nintendo files are part of undev**; keep them out of the repository.
 
-Put the `undev` folder next to the `NDEV-20100303` folder and undev finds the
-driver files by itself (or point at them with `--drivers`).
+Put Nintendo's `NDEV-20100303` folder next to the `undev` folder, or inside it, and
+undev finds the driver files by itself (or point at them with `--drivers`).
 
 ## Setup
 
