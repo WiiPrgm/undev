@@ -156,20 +156,48 @@ _BLOBS = {
 }
 
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+GAME_EXTS = (".rpf", ".rvm", ".gcm", ".iso")
+
+
+def find_game(name, games_dir=None):
+    """Resolve a disc image name: as given (relative to the current folder), then in
+    --games / UNDEV_GAMES, then in undev.py's folder."""
+    if os.path.exists(name):
+        return name
+    places = [d for d in (games_dir, SCRIPT_DIR) if d]
+    for d in places:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    found = []
+    for d in [os.getcwd()] + places:
+        try:
+            found += sorted(f for f in os.listdir(d) if f.lower().endswith(GAME_EXTS))
+        except OSError:
+            pass
+    msg = "can't find disc image %r.\n  looked in: %s" % (
+        name, ", ".join([os.getcwd()] + places))
+    if found:
+        msg += "\n  disc images there: " + ", ".join(dict.fromkeys(found))
+    msg += "\n  (use a full path, or --games FOLDER)"
+    sys.exit(msg)
+
+
 class FirmwareStore:
     """Loads the FX2 firmware and FPGA bitstreams from the driver package."""
 
     def __init__(self, drivers_dir, di_fpga="2009"):
+        # drivers_dir: one folder, or a list searched in order
+        dirs = [drivers_dir] if isinstance(drivers_dir, str) else list(drivers_dir)
+        drivers_dir = dirs[0]
         self.root = drivers_dir
         self.di_fpga = di_fpga
         self._cache = {}
         # The driver folders may sit directly in drivers_dir or one level down
         # (e.g. <dir>/NDEV-20100303/ND-Drivers-...); newest package first.
-        # Also look next to undev.py itself, so a copy of the NDEV folder can sit
-        # inside the undev folder.
         self.roots = []
-        here = os.path.dirname(os.path.abspath(__file__))
-        for base in (drivers_dir, here):
+        for base in dirs:
             if base in self.roots:
                 continue
             self.roots.append(base)
@@ -190,8 +218,8 @@ class FirmwareStore:
             raise RuntimeError(
                 "can't find the NDEV firmware in Nintendo's driver files.\n"
                 "  undev looked in:\n    " + "\n    ".join(self.roots) + "\n"
-                "  Put Nintendo's NDEV folder (e.g. NDEV-20100303) next to the undev folder\n"
-                "  or inside it, or run with  --drivers \"C:\\path\\to\\folder\"\n"
+                "  Put Nintendo's NDEV folder (e.g. NDEV-20100303) in the same folder as\n"
+                "  undev.py, or run with  --drivers \"C:\\path\\to\\folder\"\n"
                 "  (details: %s)" % str(e).replace("\n", " "))
 
     def get(self, name):
@@ -1857,9 +1885,12 @@ def cmd_serve(args, fw):
 
 def main():
     ap = argparse.ArgumentParser(prog="undev", description=__doc__.split("\n\n")[0].strip())
-    ap.add_argument("--drivers", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    help="folder with Nintendo's ND-Drivers-* folders, or one above it "
-                         "(default: the folder above this script)")
+    ap.add_argument("--drivers", default=os.environ.get("UNDEV_DRIVERS"),
+                    help="folder with Nintendo's NDEV-* or ND-Drivers-* folders (default: "
+                         "UNDEV_DRIVERS, else undev.py's own folder, then the one above it)")
+    ap.add_argument("--games", default=os.environ.get("UNDEV_GAMES"),
+                    help="extra folder to look in for disc images (default: UNDEV_GAMES); "
+                         "the current folder and undev.py's folder are always searched")
     ap.add_argument("--di-fpga", choices=("2009", "2007"), default="2009",
                     help="DI FPGA bitstream: 2009 (64-bit driver) or 2007 (32-bit driver)")
     ap.add_argument("--serial", type=lambda s: int(s, 16), help="NDEV serial (hex) to use")
@@ -1891,7 +1922,12 @@ def main():
                    help=".rpf: check every FST file against the table")
     i.add_argument("--entries", action="store_true", help=".rpf: list the table")
     args = ap.parse_args()
-    fw = FirmwareStore(args.drivers, args.di_fpga)
+    if args.drivers:
+        fw = FirmwareStore(args.drivers, args.di_fpga)
+    else:
+        fw = FirmwareStore([SCRIPT_DIR, os.path.dirname(SCRIPT_DIR)], args.di_fpga)
+    if getattr(args, "image", None):
+        args.image = find_game(args.image, args.games)
     if args.cmd == "extract":
         fw.extract_all(args.out_dir)
     elif args.cmd == "init":

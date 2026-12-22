@@ -32,8 +32,26 @@ output.
   `ND-Drivers-Win64-090710` / `ND-Drivers-070625` and checks it against known
   checksums. **No Nintendo files are part of undev**; keep them out of the repository.
 
-Put Nintendo's `NDEV-20100303` folder next to the `undev` folder, or inside it, and
-undev finds the driver files by itself (or point at them with `--drivers`).
+## Folder layout
+
+Keep everything in one folder:
+
+```
+undev\
+  undev.py
+  NDEV-20100303\      <- your copy of Nintendo's NDEV package (firmware comes from here)
+  Barbie9.rpf         <- your disc images
+```
+
+- **Firmware:** undev searches its own folder (and `NDEV-*` folders inside it), then the
+  folder above it. Use `--drivers FOLDER` or the `UNDEV_DRIVERS` environment variable
+  to point somewhere else.
+- **Games:** `serve Barbie9.rpf` looks in the current folder, then in
+  `--games FOLDER` / `UNDEV_GAMES` if set, then in undev's folder. A full path always
+  works. If the image isn't found, undev lists the disc images it did find.
+
+On Windows, `setx UNDEV_GAMES "D:\Wii\images"` sets a games folder permanently (open a
+new window afterwards).
 
 ## Setup
 
@@ -61,8 +79,6 @@ python undev.py inspect game.rpf --verify
 python undev.py serve game.rpf --reset -v
 ```
 
-By default `--drivers` is the folder above `undev/`, and any `NDEV-*` folders
-directly inside it are searched too.
 
 ## The .rpf format
 
