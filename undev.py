@@ -1,0 +1,1887 @@
+#!/usr/bin/env python3
+"""
+undev - open host-side tool for the Nintendo NDEV (Wii/RVL development unit).
+
+(Started as ndevtool.py in NDEV-20100303/NDEV-Analysis.)
+
+Re-implements, in Python + libusb, what the NDEV-20100303 package does on Windows:
+
+  * FX2 firmware download + Xilinx FPGA configuration
+      (normally done by DITOUSB*/EXITOUSB* drivers when the NDEV is powered on)
+  * FPGA register protocol over bulk EP2 (OUT) / EP4 (IN), 0xBEEF terminated
+      (LibDiToUsb.dll / LibExiToUsb.dll)
+  * Optical-disc-drive emulation - answering the console's DI drive opcodes
+      (0x12, 0xA8, 0xAB, 0xE0 ...) from a disc image (what ODEM.exe does)
+  * NDEV CPU reset through the "Mr. EXI" EXI-to-USB bridge (ODEM -r)
+  * EXI2 mailbox (the CodeWarrior debugger channel, ndev_exi2_comm.dll)
+
+Everything here was derived by reverse engineering the driver package.
+IT HAS NOT BEEN TESTED AGAINST REAL HARDWARE. Read NDEV_Reference.md first.
+
+Requirements:  Python 3.8+ and  pip install pyusb libusb-package
+  Windows: 'undev.py setup' assigns Windows' built-in WinUSB driver to the NDEV's
+           USB devices (once per USB port; replaces Nintendo's driver if installed).
+  Linux:   'sudo python3 undev.py setup' installs a udev rule (or run undev as root).
+
+Disc sources for 'serve':
+  * raw images (.iso/.gcm/.rvm; --header skips bytes at the start of the file)
+  * .rpf "packed" development discs (detected automatically by their magic)
+
+First-time setup:
+  pip install pyusb libusb-package
+  python undev.py setup        (once: Windows assigns its built-in WinUSB driver,
+                                Linux installs a udev rule; --remove undoes it)
+
+Usage:
+  python undev.py [--drivers <folder>] list
+  python undev.py [--drivers <folder>] init
+  python undev.py [--drivers <folder>] info
+  python undev.py [--drivers <folder>] reset
+  python undev.py [--drivers <folder>] serve game.rpf|game.iso [--reset] [--header 0] [-v]
+  python undev.py inspect game.rpf [--verify]
+  python undev.py [--drivers <folder>] extract out_dir
+
+--drivers is the folder holding Nintendo's driver files (ND-Drivers-*), or a
+folder above it; by default the folder above this script and its NDEV-*
+subfolders are searched.
+"""
+
+import argparse
+import bisect
+import hashlib
+import os
+import struct
+import sys
+import time
+
+# --------------------------------------------------------------------------
+# Constants recovered from the drivers
+# --------------------------------------------------------------------------
+NINTENDO_VID = 0x057E
+PID_EXI = 0x0301          # "EXI To USB Device" (two of these per NDEV)
+PID_DI = 0x0302           # "DI To USB Device"  (one per NDEV)
+
+# Bulk endpoints (from the FX2 firmware's configuration descriptor)
+EP_CMD_OUT = 0x02         # register/memory request packets
+EP_RESP_IN = 0x84         # register/memory read responses
+EP_DIFIFO_OUT = 0x06      # DI device: disc data / command results to the console
+EP_AIFIFO_OUT = 0x08      # DI device: streaming-audio FIFO
+
+# Vendor requests on EP0
+REQ_FX2_ANCHOR = 0xA0     # Cypress EZ-USB FX2 built-in RAM load (wValue = address)
+REQ_EEPROM_READ = 0x02    # wValue = (flag << 8) | i2c_addr, wIndex = offset, <=16 bytes
+REQ_EEPROM_WRITE = 0x03
+REQ_FPGA = 0x05           # wValue selects sub-function (FPGA_*)
+REQ_SYSVER = 0x01         # EXI lib: 4-byte firmware/system version
+REQ_MEM_WRITE = 0x0A      # FX2 memory write, wIndex = address
+REQ_MEM_READ = 0x0B       # FX2 memory read,  wIndex = address
+
+FPGA_BEGIN = 1            # IN 1 byte, non-zero = ready to receive bitstream
+FPGA_END = 2              # IN 1 byte, non-zero = DONE (configured OK)
+FPGA_DATA = 3             # OUT, bitstream in 64-byte chunks
+FPGA_STATUS = 4           # IN 1 byte, 0 = FPGA not configured
+FPGA_RESET = 5            # IN 1 byte, resets FPGA logic (LibDiToUsb Open, then 500 ms)
+
+FX2_CPUCS = 0xE600
+
+# DI FPGA registers (16-bit, byte addressed)
+DI_CMD = 0x00             # 0x00-0x0A: 12-byte DI command block, in bus order
+DI_STATUS = 0x0C          # event bits, active LOW; write 1 to acknowledge
+DI_CONTROL = 0x0E         # drive lines (cover, error, transfer complete ...)
+DI_FIFO_CTL = 0x10        # bit0 enable(active low), bits2-3 reset pulse, bit6 = ready
+AI_FIFO_CTL = 0x12        # bit0 enable(active low), bit2 reset pulse
+AI_FIFO_COUNT = 0x14      # x8 bytes
+DI_USB_MODE = 0x16        # 0x0F high-speed / 0x01 full-speed
+DI_WDATA_LEN = 0x18       # console->drive data length in 32-byte units
+DI_FPGA_VER = 0x1E
+DI_WDATA_MEM = 0x10000000 # FPGA buffer holding data the console wrote
+
+# EXI ("Mr. EXI") FPGA registers
+EXI_CTRL = 0x00           # bit7 = CPU hard reset (active low), bit6 = 2nd reset line
+EXI_RXD = 0x04            # 32-bit mail from console (2 words)
+EXI_TXD = 0x08            # 32-bit mail to console   (2 words)
+EXI_FPGA_VER = 0x0C
+EXI_USB_MODE = 0x10
+EXI_SHMEM = 0x10000       # shared RAM window (byte offset added)
+
+# DI drive error codes (24-bit sense codes, as reported by RequestError 0xE0)
+E_OK = 0x000000
+E_MOTOR_STOPPED = 0x020400
+E_DISC_ID_NOT_READ = 0x020401
+E_MEDIUM_NOT_PRESENT = 0x023A00
+E_NO_SEEK_COMPLETE = 0x030200
+E_UNRECOVERED_READ = 0x031100
+E_TRANSFER_PROTOCOL = 0x040800
+E_INVALID_COMMAND = 0x052000
+E_AUDIO_BUFFER_NOT_SET = 0x052001
+E_LBA_OUT_OF_RANGE = 0x052100
+E_INVALID_FIELD = 0x052400
+E_INVALID_AUDIO_CMD = 0x052401
+E_AUDIO_CFG_PERIOD = 0x052402
+E_END_OF_USER_AREA = 0x056300
+E_MEDIUM_CHANGED = 0x062800
+E_MEDIUM_REMOVAL_REQ = 0x0B5A01
+
+# Drive status byte (first byte of the RequestError reply)
+ST_READY, ST_COVER_OPEN, ST_DISC_CHANGED, ST_NO_DISC, ST_MOTOR_STOPPED, ST_ID_NOT_READ = range(6)
+
+
+# --------------------------------------------------------------------------
+# Firmware / bitstream images, taken straight out of the user's driver files
+# --------------------------------------------------------------------------
+_BLOBS = {
+    # name: [(relative path, file offset, length, md5), ...]  first match wins
+    "di_fx2": [
+        ("ND-Drivers-Win64-090710/DITOUSB2.dll", 0x205B0, 0x1FB7, "38235acc3697dd7b651f894fb0dcfa41"),
+        ("ND-Drivers-070625/DITOUSB.sys", 0x27190, 0x1FB7, "38235acc3697dd7b651f894fb0dcfa41"),
+    ],
+    "di_fpga_2009": [
+        ("ND-Drivers-Win64-090710/DITOUSB2.dll", 0x00620, 0x1FF88, "705479e88ab6cdcef58814242f0306d6"),
+    ],
+    "di_fpga_2007": [
+        ("ND-Drivers-070625/DITOUSB.sys", 0x07200, 0x1FF88, "e8f5a166ee6c89385831571cf5e97991"),
+    ],
+    "exi_fx2_type1": [  # "EXI TO USB"  (boots with bcdDevice 0x01xx)
+        ("ND-Drivers-Win64-090710/EXITOUSB2.dll", 0x205B0, 0x1FB7, "30e678369b1cbca7dc283b2debe061b9"),
+        ("ND-Drivers-070625/EXITOUSB.sys", 0x28E50, 0x1FB7, "30e678369b1cbca7dc283b2debe061b9"),
+    ],
+    "exi_fx2_type2": [  # "Mr. EXI"     (boots with bcdDevice 0x02xx)
+        ("ND-Drivers-Win64-090710/EXITOUSB2.dll", 0x22570, 0x1FB7, "92d0106329e2337458a09abd77c85078"),
+        ("ND-Drivers-070625/EXITOUSB.sys", 0x26E90, 0x1FB7, "92d0106329e2337458a09abd77c85078"),
+    ],
+    "exi_fpga": [
+        ("ND-Drivers-Win64-090710/EXITOUSB2.dll", 0x00620, 0x1FF88, "e35695b0d048fda3b17c7837206d27e2"),
+        ("ND-Drivers-070625/EXITOUSB.sys", 0x06F00, 0x1FF88, "e35695b0d048fda3b17c7837206d27e2"),
+    ],
+}
+
+
+class FirmwareStore:
+    """Loads the FX2 firmware and FPGA bitstreams from the driver package."""
+
+    def __init__(self, drivers_dir, di_fpga="2009"):
+        self.root = drivers_dir
+        self.di_fpga = di_fpga
+        self._cache = {}
+        # The driver folders may sit directly in drivers_dir or one level down
+        # (e.g. <dir>/NDEV-20100303/ND-Drivers-...); newest package first.
+        self.roots = [drivers_dir]
+        try:
+            subs = sorted((d for d in os.listdir(drivers_dir) if d.upper().startswith("NDEV")),
+                          reverse=True)
+            self.roots += [os.path.join(drivers_dir, d) for d in subs
+                           if os.path.isdir(os.path.join(drivers_dir, d))]
+        except OSError:
+            pass
+
+    def get(self, name):
+        if name == "di_fpga":
+            name = "di_fpga_" + self.di_fpga
+        if name in self._cache:
+            return self._cache[name]
+        errors = []
+        candidates = [(os.path.join(r, *rel.split("/")), off, length, md5)
+                      for rel, off, length, md5 in _BLOBS[name] for r in self.roots]
+        for path, off, length, md5 in candidates:
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    data = f.read(length)
+            except OSError as e:
+                errors.append("%s: %s" % (path, e))
+                continue
+            if hashlib.md5(data).hexdigest() != md5:
+                errors.append("%s: checksum mismatch" % path)
+                continue
+            self._cache[name] = data
+            return data
+        if not errors:
+            errors = ["no driver files found under: " + ", ".join(self.roots)]
+        raise RuntimeError("cannot load %s from driver package:\n  " % name + "\n  ".join(errors))
+
+    def extract_all(self, out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+        for name in _BLOBS:
+            data = self.get(name)
+            path = os.path.join(out_dir, name + (".bit" if "fpga" in name else ".bin"))
+            with open(path, "wb") as f:
+                f.write(data)
+            print("%-16s %6d bytes  -> %s" % (name, len(data), path))
+
+
+# --------------------------------------------------------------------------
+# Low level USB helpers
+# --------------------------------------------------------------------------
+_BACKEND = None
+_BACKEND_DONE = False
+
+
+def _usb():
+    try:
+        import usb.core
+        import usb.util
+    except ImportError:
+        sys.exit("pyusb is required:  pip install pyusb libusb-package")
+    return usb
+
+
+def _backend():
+    """libusb backend: the DLL bundled by 'libusb-package' if installed, else
+    whatever libusb pyusb finds on the system (None = pyusb's default)."""
+    global _BACKEND, _BACKEND_DONE
+    if not _BACKEND_DONE:
+        _BACKEND_DONE = True
+        try:
+            import libusb_package
+            _BACKEND = libusb_package.get_libusb1_backend()
+        except Exception:
+            _BACKEND = None
+    return _BACKEND
+
+
+def crc16_arc(data, crc=0):
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+class FX2Device:
+    """One NDEV USB function (Cypress FX2 + Xilinx XC3S200 behind it)."""
+
+    TIMEOUT = 10000  # ms, same as the UMDF driver's pipe timeout
+
+    def __init__(self, dev):
+        self.dev = dev
+        self.max_packet = 64
+        self._claimed = False
+
+    # identity -------------------------------------------------------------
+    @property
+    def pid(self):
+        return self.dev.idProduct
+
+    @property
+    def bcd(self):
+        return self.dev.bcdDevice
+
+    @property
+    def firmware_running(self):
+        # The drivers download firmware when the low byte of bcdDevice is 0;
+        # after re-enumeration Nintendo's program reports 0x0101 / 0x0201.
+        # undev on Windows keeps the original bcdDevice (see keep_usb_ids), so
+        # when the low byte is 0 we ask the chip: the FX2 boot loader stalls
+        # vendor request 1, Nintendo's program answers it.
+        if (self.bcd & 0xFF) != 0:
+            return True
+        if getattr(self, "_running", None) is None:
+            try:
+                self.dev.ctrl_transfer(0xC0, REQ_SYSVER, 0, 0, 4, 1000)
+                self._running = True
+            except Exception:
+                self._running = False
+        return self._running
+
+    @property
+    def exi_type(self):
+        """1 = 'EXI TO USB', 2 = 'Mr. EXI' (only meaningful for PID 0x0301)."""
+        return 2 if (self.bcd & 0xFF00) == 0x0200 else 1
+
+    def describe(self):
+        kind = "DI " if self.pid == PID_DI else "EXI%d" % self.exi_type
+        state = "firmware running" if self.firmware_running else "no firmware"
+        return "%s bus %s addr %s bcdDevice=%04X (%s)" % (
+            kind, self.dev.bus, self.dev.address, self.bcd, state)
+
+    # setup --------------------------------------------------------------
+    def open(self):
+        if self._claimed:
+            return
+        usb = _usb()
+        try:
+            if self.dev.is_kernel_driver_active(0):
+                self.dev.detach_kernel_driver(0)
+        except (NotImplementedError, usb.core.USBError):
+            pass
+        try:
+            self.dev.set_configuration()
+        except usb.core.USBError:
+            pass  # already configured
+        usb.util.claim_interface(self.dev, 0)
+        self._claimed = True
+        try:
+            cfg = self.dev.get_active_configuration()
+            eps = [ep.wMaxPacketSize for ep in cfg[(0, 0)]]
+            self.max_packet = max(eps) if eps else 64
+        except Exception:
+            self.max_packet = 64
+
+    def close(self):
+        if self._claimed:
+            _usb().util.release_interface(self.dev, 0)
+            self._claimed = False
+        _usb().util.dispose_resources(self.dev)
+
+    # EP0 vendor requests -----------------------------------------------
+    def vin(self, req, value, index, length):
+        return bytes(self.dev.ctrl_transfer(0xC0, req, value, index, length, self.TIMEOUT))
+
+    def vout(self, req, value, index, data):
+        return self.dev.ctrl_transfer(0x40, req, value, index, bytes(data), self.TIMEOUT)
+
+    FX2_CHUNK = 0x400   # Nintendo's driver used 0x800; smaller is gentler on host stacks
+
+    def load_fx2_firmware(self, image):
+        """Cypress 'anchor' load: hold 8051 in reset, write RAM, read it back, release.
+        Raises RuntimeError if the read-back doesn't match (the CPU is left held)."""
+        self.vout(REQ_FX2_ANCHOR, FX2_CPUCS, 0, b"\x01")
+        for off in range(0, len(image), self.FX2_CHUNK):
+            chunk = image[off:off + self.FX2_CHUNK]
+            n = self.vout(REQ_FX2_ANCHOR, off, 0, chunk)
+            if n is not None and n != len(chunk):
+                raise RuntimeError("short write at %04X: %s of %d bytes" % (off, n, len(chunk)))
+        for off in range(0, len(image), self.FX2_CHUNK):
+            chunk = image[off:off + self.FX2_CHUNK]
+            back = self.vin(REQ_FX2_ANCHOR, off, 0, len(chunk))
+            if back != chunk:
+                bad = next((i for i in range(min(len(back), len(chunk))) if back[i] != chunk[i]),
+                           min(len(back), len(chunk)))
+                raise RuntimeError("RAM read-back mismatch at %04X (got %d bytes)" % (off + bad, len(back)))
+        self.vout(REQ_FX2_ANCHOR, FX2_CPUCS, 0, b"\x00")
+        # the FX2 now disconnects and re-enumerates with the new descriptors
+
+    def fpga_configured(self):
+        return self.vin(REQ_FPGA, FPGA_STATUS, 0, 1)[0] != 0
+
+    def configure_fpga(self, bitstream):
+        if self.vin(REQ_FPGA, FPGA_BEGIN, 0, 1)[0] == 0:
+            raise RuntimeError("FPGA refused to enter configuration mode")
+        for off in range(0, len(bitstream), 64):
+            self.vout(REQ_FPGA, FPGA_DATA, 0, bitstream[off:off + 64])
+        if self.vin(REQ_FPGA, FPGA_END, 0, 1)[0] == 0:
+            raise RuntimeError("FPGA did not report DONE after configuration")
+
+    def reset_fpga_logic(self):
+        self.vin(REQ_FPGA, FPGA_RESET, 0, 1)
+
+    def eeprom_read(self, offset, length, i2c_addr=0xA2, flag=1):
+        out = b""
+        while length > 0:
+            n = min(16, length)
+            out += self.vin(REQ_EEPROM_READ, (flag << 8) | i2c_addr, offset, n)
+            offset += n
+            length -= n
+        return out
+
+    def serial_number(self):
+        """Serial stored at EEPROM 0xA2:0x1FF0 (16 bytes) with a CRC-16/ARC check."""
+        blk = self.eeprom_read(0x1FF0, 16)
+        crc = crc16_arc(blk[:12] + b"\xff\xff\xff\xff")
+        if crc != struct.unpack_from("<H", blk, 12)[0]:
+            return None
+        return struct.unpack_from(">I", blk, 0)[0]
+
+    # FPGA register protocol (bulk) ---------------------------------------
+    @staticmethod
+    def _header(addr, count, write):
+        a = (addr | 0x80000000) if write else (addr & 0x7FFFFFFF)
+        return struct.pack("<4H", (a >> 16) & 0xFFFF, a & 0xFFFF,
+                           (count >> 16) & 0xFFFF, count & 0xFFFF)
+
+    def _read_exact(self, ep, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = bytes(self.dev.read(ep, n - len(buf), self.TIMEOUT))
+            if not chunk:
+                break
+            buf += chunk
+        if len(buf) < n:
+            raise IOError("short read on EP%02X: %d of %d bytes" % (ep, len(buf), n))
+        return buf
+
+    def reg_write(self, addr, words):
+        if isinstance(words, int):
+            words = [words]
+        pkt = self._header(addr, len(words), True)
+        pkt += struct.pack("<%dH" % len(words), *[w & 0xFFFF for w in words])
+        pkt += b"\xEF\xBE"
+        self.dev.write(EP_CMD_OUT, pkt, self.TIMEOUT)
+
+    def reg_read_raw(self, addr, count, pad_words=0):
+        self.dev.write(EP_CMD_OUT, self._header(addr, count + pad_words, False) + b"\xEF\xBE",
+                       self.TIMEOUT)
+        resp = self._read_exact(EP_RESP_IN, (count + pad_words) * 2 + 10)
+        return resp[8:8 + count * 2]
+
+    def reg_read(self, addr, count=1):
+        raw = self.reg_read_raw(addr, count)
+        return list(struct.unpack("<%dH" % count, raw))
+
+    def reg_read1(self, addr):
+        return self.reg_read(addr, 1)[0]
+
+    def reg_modify(self, addr, set_bits=0, clear_bits=0):
+        v = self.reg_read1(addr)
+        v = (v | set_bits) & ~clear_bits & 0xFFFF
+        self.reg_write(addr, v)
+        return v
+
+    def set_usb_mode_register(self, reg):
+        self.reg_write(reg, 0x0F if self.max_packet > 64 else 0x01)
+
+
+# --------------------------------------------------------------------------
+# DI bridge (PID 0x0302)
+# --------------------------------------------------------------------------
+class DIBridge(FX2Device):
+
+    def open(self, reset_logic=True):
+        super().open()
+        if reset_logic:                       # LibDiToUsb Open(): ResetFPGA + 500 ms
+            self.reset_fpga_logic()
+            time.sleep(0.5)
+        self.set_usb_mode_register(DI_USB_MODE)
+        self.fpga_version = self.reg_read1(DI_FPGA_VER)
+
+    # status / control
+    def ack_status(self, bits):                 # SetDIStatus(x): writes x to reg 0x0C
+        self.reg_write(DI_STATUS, bits)
+
+    def set_control(self, value):               # SetDIControl
+        self.reg_write(DI_CONTROL, value)
+
+    def control_ex(self, set_bits=0, clear_bits=0):   # SetDIControlEx
+        return self.reg_modify(DI_CONTROL, set_bits, clear_bits)
+
+    # FIFOs
+    def di_fifo_clear(self):
+        v = self.reg_read1(DI_FIFO_CTL)
+        self.reg_write(DI_FIFO_CTL, v & ~0x0C)
+        self.reg_write(DI_FIFO_CTL, (v & ~0x0C) | 0x0C)
+
+    def di_fifo_enable(self, enable):
+        self.reg_modify(DI_FIFO_CTL, 0 if enable else 1, 1 if enable else 0)
+
+    def ai_fifo_clear(self):
+        v = self.reg_read1(AI_FIFO_CTL)
+        self.reg_write(AI_FIFO_CTL, v & ~0x04)
+        self.reg_write(AI_FIFO_CTL, (v & ~0x04) | 0x04)
+
+    def ai_fifo_enable(self, enable):
+        self.reg_modify(AI_FIFO_CTL, 0 if enable else 1, 1 if enable else 0)
+
+    def write_di_fifo(self, data):
+        if data:
+            self.dev.write(EP_DIFIFO_OUT, bytes(data), self.TIMEOUT)
+
+    def write_ai_fifo(self, data):
+        if data:
+            self.dev.write(EP_AIFIFO_OUT, bytes(data), self.TIMEOUT)
+
+    def snapshot(self):
+        """Read registers 0x00-0x1E in one transaction (what ODEM polls)."""
+        raw = self.reg_read_raw(0x00, 16)
+        words = struct.unpack("<16H", raw)
+        return raw[:12], words
+
+    def read_write_data(self, length):
+        """Fetch data the console sent with a drive-bound command (ReadWriteResponse)."""
+        self.reg_write(DI_WDATA_LEN, length // 32)
+        saved = self.reg_read1(DI_FIFO_CTL)
+        self.reg_write(DI_FIFO_CTL, (saved & ~0x02) | 0x01)
+        self.control_ex(0, 0x80)
+        data = self.reg_read_raw(DI_WDATA_MEM, (length & ~0x1F) // 2)
+        self.reg_write(DI_FIFO_CTL, saved)
+        return data
+
+    def legacy_response_end(self):
+        """DiCommandResponseEnd as done by the 32-bit DITOUSB.sys (FPGA rev < 3)."""
+        v = self.reg_read1(DI_FIFO_CTL)
+        self.reg_write(DI_FIFO_CTL, v & ~0x0C)
+        self.reg_write(DI_FIFO_CTL, (v & ~0x0C) | 0x0C)
+        self.reg_write(DI_STATUS, 0x20)
+        self.control_ex(0, 0x80)
+
+
+# --------------------------------------------------------------------------
+# EXI bridge (PID 0x0301)
+# --------------------------------------------------------------------------
+class ExiBridge(FX2Device):
+
+    def open(self):
+        super().open()
+        self.set_usb_mode_register(EXI_USB_MODE)
+
+    def pulse_line(self, mask, hold=0.05):
+        """Drive an active-low line in EXI_CTRL low, then release it."""
+        v = self.reg_read1(EXI_CTRL)
+        self.reg_write(EXI_CTRL, v & ~mask)
+        time.sleep(hold)
+        self.reg_write(EXI_CTRL, v | mask)
+
+    def reset_cpu(self):
+        self.pulse_line(0x80)     # what ODEM.exe -r / "Reset" does
+
+    # shared memory + mailbox (debugger channel) --------------------------
+    def shmem_read(self, offset, nbytes):
+        words = (nbytes + 1) // 2
+        n = words * 2 + 10
+        pad = 4 if (n > self.max_packet and 2 <= n % self.max_packet <= 6) else 0
+        return self.reg_read_raw(EXI_SHMEM + offset, words, pad)[:nbytes]
+
+    def shmem_write(self, offset, data):
+        if len(data) & 1:
+            data += b"\x00"
+        self.reg_write(EXI_SHMEM + offset, list(struct.unpack("<%dH" % (len(data) // 2), data)))
+
+    def get_rxd(self):
+        lo, hi = self.reg_read(EXI_RXD, 2)
+        return lo | (hi << 16)
+
+    def set_txd(self, value):
+        self.reg_write(EXI_TXD, [value & 0xFFFF, (value >> 16) & 0xFFFF])
+
+
+class Exi2Mailbox:
+    """Host side of the EXI2 'ODEMU' mailbox used by DebuggerDriver.o (console)."""
+
+    def __init__(self, exi):
+        self.exi = exi
+        self.counter = 0
+
+    def console_has_mail(self):
+        return (self.exi.reg_read1(EXI_CTRL) & 0x04) == 0     # inferred
+
+    def send(self, data):
+        for off in range(0, len(data), 0x800):
+            chunk = data[off:off + 0x800]
+            page = (self.counter & 1) * 0x800
+            self.exi.shmem_write(0x1000 + page, chunk + b"\x00" * (-len(chunk) % 4))
+            mail = 0x1F000000 | ((self.counter & 0xFF) << 16) | (len(chunk) & 0x1FFF)
+            self.exi.set_txd(mail)
+            self.counter += 1
+
+    def receive(self):
+        mail = self.exi.get_rxd()
+        if (mail & 0x1F000000) != 0x1F000000:
+            return None
+        size = min(mail & 0x1FFF, 0x800)
+        page = (mail >> 5) & 0x800
+        return self.exi.shmem_read(page, (size + 3) & ~3)[:size]
+
+
+# --------------------------------------------------------------------------
+# One-time driver setup ("undev setup")
+# --------------------------------------------------------------------------
+UDEV_RULE_PATH = "/etc/udev/rules.d/99-undev-ndev.rules"
+UDEV_RULE = ('# Nintendo NDEV I/O board (undev)\n'
+             'SUBSYSTEM=="usb", ATTR{idVendor}=="057e", ATTR{idProduct}=="0301", MODE="0666"\n'
+             'SUBSYSTEM=="usb", ATTR{idVendor}=="057e", ATTR{idProduct}=="0302", MODE="0666"\n')
+
+MANUAL_WINUSB_STEPS = """\
+To assign the driver by hand (built into Windows, nothing to download):
+  1. Open Device Manager and find the NDEV device (USB ID 057E:0301 or 057E:0302;
+     before firmware is loaded it usually shows as "Unknown USB Device").
+  2. Right-click it > Update driver > Browse my computer for drivers >
+     Let me pick from a list of available drivers on my computer.
+  3. Choose "Universal Serial Bus devices", then "WinUsb Device", then Next.
+  4. Accept the warning. Repeat for each of the three NDEV devices."""
+
+
+def _setup_linux(remove):
+    if remove:
+        if os.path.exists(UDEV_RULE_PATH):
+            if os.geteuid() != 0:
+                sys.exit("run as root to remove the rule:  sudo python3 %s setup --remove" % sys.argv[0])
+            os.remove(UDEV_RULE_PATH)
+            print("removed " + UDEV_RULE_PATH)
+        else:
+            print("no undev udev rule installed")
+        return
+    if not os.path.isdir(os.path.dirname(UDEV_RULE_PATH)):
+        print("udev isn't installed on this system (no %s)." % os.path.dirname(UDEV_RULE_PATH))
+        print("Run undev as root instead, or give your user access to USB devices 057e:0301/0302.")
+        return
+    if os.path.exists(UDEV_RULE_PATH):
+        with open(UDEV_RULE_PATH) as f:
+            if f.read() == UDEV_RULE:
+                print("udev rule already installed: " + UDEV_RULE_PATH)
+                return
+    if os.geteuid() != 0:
+        print("This installs a udev rule so undev can use the NDEV without root:")
+        print("  " + UDEV_RULE_PATH)
+        sys.exit("run it as root:  sudo python3 %s setup" % sys.argv[0])
+    with open(UDEV_RULE_PATH, "w") as f:
+        f.write(UDEV_RULE)
+    print("wrote " + UDEV_RULE_PATH)
+    os.system("udevadm control --reload-rules && udevadm trigger --subsystem-match=usb")
+    print("done - unplug and replug the NDEV's USB cables (or power-cycle it)")
+
+
+def _win_api():
+    """ctypes bindings for the Windows device-installation API.
+    WCHAR buffers are declared as 16-bit integer arrays so the structure
+    layout is identical everywhere (and checkable off Windows)."""
+    import ctypes
+    from ctypes import c_uint16, c_uint32, c_uint64, c_size_t, c_void_p, c_int, POINTER, byref
+
+    DWORD, WORD, BOOL = c_uint32, c_uint16, c_int
+    pack = 1 if ctypes.sizeof(c_void_p) == 4 else 0      # setupapi.h: pshpack1 on 32-bit
+
+    def struct(name, fields):
+        attrs = {"_fields_": fields}
+        if pack:
+            attrs["_pack_"] = pack
+        return type(name, (ctypes.Structure,), attrs)
+
+    GUID = struct("GUID", [("Data1", DWORD), ("Data2", WORD), ("Data3", WORD),
+                           ("Data4", ctypes.c_ubyte * 8)])
+    SP_DEVINFO_DATA = struct("SP_DEVINFO_DATA", [("cbSize", DWORD), ("ClassGuid", GUID),
+                                                 ("DevInst", DWORD), ("Reserved", c_size_t)])
+    SP_DEVINSTALL_PARAMS_W = struct("SP_DEVINSTALL_PARAMS_W", [
+        ("cbSize", DWORD), ("Flags", DWORD), ("FlagsEx", DWORD), ("hwndParent", c_void_p),
+        ("InstallMsgHandler", c_void_p), ("InstallMsgHandlerContext", c_void_p),
+        ("FileQueue", c_void_p), ("ClassInstallReserved", c_size_t), ("Reserved", DWORD),
+        ("DriverPath", c_uint16 * 260)])
+    SP_DRVINFO_DATA_V2_W = struct("SP_DRVINFO_DATA_V2_W", [
+        ("cbSize", DWORD), ("DriverType", DWORD), ("Reserved", c_size_t),
+        ("Description", c_uint16 * 256), ("MfgName", c_uint16 * 256),
+        ("ProviderName", c_uint16 * 256), ("DriverDate", c_uint64), ("DriverVersion", c_uint64)])
+
+    api = {"ctypes": ctypes, "byref": byref, "GUID": GUID, "SP_DEVINFO_DATA": SP_DEVINFO_DATA,
+           "SP_DEVINSTALL_PARAMS_W": SP_DEVINSTALL_PARAMS_W,
+           "SP_DRVINFO_DATA_V2_W": SP_DRVINFO_DATA_V2_W}
+    if os.name != "nt":
+        return api                                       # layouts only (for checks)
+
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    newdev = ctypes.WinDLL("newdev", use_last_error=True)
+    cfgmgr = ctypes.WinDLL("cfgmgr32")
+    HDEVINFO = c_void_p
+    P_DI, P_DIP, P_DRV = POINTER(SP_DEVINFO_DATA), POINTER(SP_DEVINSTALL_PARAMS_W), POINTER(SP_DRVINFO_DATA_V2_W)
+
+    def fn(dll, name, res, args):
+        f = getattr(dll, name)
+        f.restype, f.argtypes = res, args
+        api[name] = f
+
+    fn(setupapi, "SetupDiGetClassDevsW", HDEVINFO, [c_void_p, ctypes.c_wchar_p, c_void_p, DWORD])
+    fn(setupapi, "SetupDiEnumDeviceInfo", BOOL, [HDEVINFO, DWORD, P_DI])
+    fn(setupapi, "SetupDiGetDeviceRegistryPropertyW", BOOL,
+       [HDEVINFO, P_DI, DWORD, POINTER(DWORD), c_void_p, DWORD, POINTER(DWORD)])
+    fn(setupapi, "SetupDiGetDeviceInstanceIdW", BOOL, [HDEVINFO, P_DI, ctypes.c_wchar_p, DWORD, POINTER(DWORD)])
+    fn(setupapi, "SetupDiDestroyDeviceInfoList", BOOL, [HDEVINFO])
+    fn(setupapi, "SetupDiGetDeviceInstallParamsW", BOOL, [HDEVINFO, P_DI, P_DIP])
+    fn(setupapi, "SetupDiSetDeviceInstallParamsW", BOOL, [HDEVINFO, P_DI, P_DIP])
+    fn(setupapi, "SetupDiBuildDriverInfoList", BOOL, [HDEVINFO, P_DI, DWORD])
+    fn(setupapi, "SetupDiEnumDriverInfoW", BOOL, [HDEVINFO, P_DI, DWORD, DWORD, P_DRV])
+    fn(setupapi, "SetupDiDestroyDriverInfoList", BOOL, [HDEVINFO, P_DI, DWORD])
+    fn(newdev, "DiInstallDevice", BOOL, [c_void_p, HDEVINFO, P_DI, P_DRV, DWORD, POINTER(BOOL)])
+    fn(newdev, "DiShowUpdateDevice", BOOL, [c_void_p, HDEVINFO, P_DI, DWORD, POINTER(BOOL)])
+    fn(newdev, "DiUninstallDevice", BOOL, [c_void_p, HDEVINFO, P_DI, DWORD, POINTER(BOOL)])
+    fn(cfgmgr, "CM_Locate_DevNodeW", DWORD, [POINTER(DWORD), ctypes.c_wchar_p, DWORD])
+    fn(cfgmgr, "CM_Reenumerate_DevNode", DWORD, [DWORD, DWORD])
+    fn(cfgmgr, "CM_Get_DevNode_Status", DWORD, [POINTER(DWORD), POINTER(DWORD), DWORD, DWORD])
+    api["BOOL"] = BOOL
+    api["DWORD"] = DWORD
+    return api
+
+
+def _w(arr):
+    """16-bit WCHAR array -> str"""
+    s = bytes(arr).decode("utf-16-le", "replace")
+    return s.split("\0", 1)[0]
+
+
+def _win_prop(api, hdi, dev, prop):
+    """Registry property as a list of strings ([] if absent)."""
+    ct = api["ctypes"]
+    need = api["DWORD"](0)
+    regtype = api["DWORD"](0)
+    api["SetupDiGetDeviceRegistryPropertyW"](hdi, ct.byref(dev), prop, ct.byref(regtype), None, 0, ct.byref(need))
+    if need.value == 0:
+        return []
+    buf = ct.create_string_buffer(need.value + 4)
+    if not api["SetupDiGetDeviceRegistryPropertyW"](hdi, ct.byref(dev), prop, ct.byref(regtype),
+                                                    buf, need.value + 4, None):
+        return []
+    return [s for s in buf.raw[:need.value].decode("utf-16-le", "replace").split("\0") if s]
+
+
+def _win_ndev_devices(api):
+    """[(hdi, SP_DEVINFO_DATA, instance id, service)] for present NDEV devices.
+    The caller destroys the returned list handle (first element of each tuple is shared)."""
+    ct = api["ctypes"]
+    DIGCF_PRESENT, DIGCF_ALLCLASSES = 0x2, 0x4
+    SPDRP_HARDWAREID, SPDRP_SERVICE = 0x1, 0x4
+    hdi = api["SetupDiGetClassDevsW"](None, "USB", None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    if not hdi or hdi == ct.c_void_p(-1).value:
+        raise OSError("SetupDiGetClassDevs failed (error %d)" % ct.get_last_error())
+    found, i = [], 0
+    while True:
+        dev = api["SP_DEVINFO_DATA"]()
+        dev.cbSize = ct.sizeof(dev)
+        if not api["SetupDiEnumDeviceInfo"](hdi, i, ct.byref(dev)):
+            break
+        i += 1
+        ids = [h.upper() for h in _win_prop(api, hdi, dev, SPDRP_HARDWAREID)]
+        if not any(h.startswith("USB\\VID_057E&PID_0301") or h.startswith("USB\\VID_057E&PID_0302")
+                   for h in ids):
+            continue
+        idbuf = ct.create_unicode_buffer(512)
+        api["SetupDiGetDeviceInstanceIdW"](hdi, ct.byref(dev), idbuf, 512, None)
+        svc = (_win_prop(api, hdi, dev, SPDRP_SERVICE) or [""])[0]
+        found.append((hdi, dev, idbuf.value, svc))
+    return hdi, found
+
+
+def _win_install_winusb(api, hdi, dev):
+    """Assign Windows' in-box 'WinUsb Device' driver (winusb.inf), like Device
+    Manager's 'Let me pick'. Returns True if Windows reports success."""
+    ct = api["ctypes"]
+    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, SPDIT_CLASSDRIVER = 0x00010000, 0x00000800, 1
+    params = api["SP_DEVINSTALL_PARAMS_W"]()
+    params.cbSize = ct.sizeof(params)
+    if not api["SetupDiGetDeviceInstallParamsW"](hdi, ct.byref(dev), ct.byref(params)):
+        return False
+    inf = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "INF", "winusb.inf")
+    enc = inf.encode("utf-16-le")
+    ct.memset(params.DriverPath, 0, ct.sizeof(params.DriverPath))
+    ct.memmove(params.DriverPath, enc, min(len(enc), ct.sizeof(params.DriverPath) - 2))
+    params.Flags |= DI_ENUMSINGLEINF
+    params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS
+    if not api["SetupDiSetDeviceInstallParamsW"](hdi, ct.byref(dev), ct.byref(params)):
+        return False
+    if not api["SetupDiBuildDriverInfoList"](hdi, ct.byref(dev), SPDIT_CLASSDRIVER):
+        return False
+    chosen, idx = None, 0
+    while True:
+        drv = api["SP_DRVINFO_DATA_V2_W"]()
+        drv.cbSize = ct.sizeof(drv)
+        if not api["SetupDiEnumDriverInfoW"](hdi, ct.byref(dev), SPDIT_CLASSDRIVER, idx, ct.byref(drv)):
+            break
+        idx += 1
+        if "winusb" in _w(drv.Description).lower():
+            chosen = drv
+            break
+    ok = False
+    if chosen is not None:
+        reboot = api["BOOL"](0)
+        ok = bool(api["DiInstallDevice"](None, hdi, ct.byref(dev), ct.byref(chosen), 0, ct.byref(reboot)))
+    api["SetupDiDestroyDriverInfoList"](hdi, ct.byref(dev), SPDIT_CLASSDRIVER)
+    return ok
+
+
+def _win_rescan(api):
+    root = api["DWORD"](0)
+    if api["CM_Locate_DevNodeW"](api["ctypes"].byref(root), None, 0) == 0:
+        api["CM_Reenumerate_DevNode"](root.value, 0)
+    time.sleep(2.0)
+
+
+def _setup_windows(remove):
+    import ctypes
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        # Re-run elevated in a new console window (Windows shows its admin prompt).
+        args = [os.path.abspath(sys.argv[0])] + sys.argv[1:] + ["--pause"]
+        params = " ".join('"%s"' % a for a in args)
+        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+        if r <= 32:
+            sys.exit("administrator rights are needed for driver setup (Windows refused, code %d)" % r)
+        print("Continuing in an administrator window...")
+        return
+
+    api = _win_api()
+    hdi, devs = _win_ndev_devices(api)
+    try:
+        if not devs:
+            print("No NDEV USB devices found. Power on the NDEV with its USB cables connected.")
+            return
+        for _, dev, inst, svc in devs:
+            name = "DI TO USB" if "PID_0302" in inst.upper() else "EXI (0301)"
+            if remove:
+                if svc.lower() != "winusb":
+                    print("%-10s %s: driver is %s, left alone" % (name, inst, svc or "none"))
+                    continue
+                reboot = api["BOOL"](0)
+                ok = api["DiUninstallDevice"](None, hdi, ctypes.byref(dev), 0, ctypes.byref(reboot))
+                print("%-10s %s: %s" % (name, inst, "removed" if ok else
+                                        "removal failed (error %d)" % ctypes.get_last_error()))
+                continue
+            if svc.lower() == "winusb":
+                print("%-10s %s: WinUSB already assigned" % (name, inst))
+                continue
+            print("%-10s %s: assigning Windows' WinUSB driver..." % (name, inst))
+            if not _win_install_winusb(api, hdi, dev):
+                print("  automatic assignment did not work (error %d); opening Windows' Update Driver"
+                      " wizard for this device" % ctypes.get_last_error())
+                reboot = api["BOOL"](0)
+                api["DiShowUpdateDevice"](None, hdi, ctypes.byref(dev), 0, ctypes.byref(reboot))
+    finally:
+        api["SetupDiDestroyDeviceInfoList"](hdi)
+
+    _win_rescan(api)
+    hdi, devs = _win_ndev_devices(api)
+    try:
+        bad = [inst for _, _, inst, svc in devs if (svc.lower() == "winusb") == bool(remove)]
+        for _, _, inst, svc in devs:
+            print("  now: %s -> %s" % (inst, svc or "no driver"))
+    finally:
+        api["SetupDiDestroyDeviceInfoList"](hdi)
+    if remove:
+        print("done" if not bad else "some devices still use WinUSB; see Device Manager")
+    elif bad:
+        print("\nSome devices still have no WinUSB driver.\n" + MANUAL_WINUSB_STEPS)
+    else:
+        print("\nAll NDEV devices use WinUSB. Next:  python %s init" % os.path.basename(sys.argv[0]))
+        print("(If you move a cable to another USB port, run setup again.)")
+
+
+def _win_elevate_self():
+    """On Windows, rerun this command as administrator in a new window (one admin
+    prompt), because Windows drops the WinUSB driver each time a chip reconnects and
+    putting it back needs admin rights.  Returns True if the caller should stop."""
+    import ctypes
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        return False
+    args = [os.path.abspath(sys.argv[0])] + sys.argv[1:] + ["--pause"]
+    params = " ".join('"%s"' % a for a in args)
+    r = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+    if r <= 32:
+        print("Windows refused administrator rights (code %d); continuing without them.\n"
+              "If the chips lose their driver after loading, init will stall." % r)
+        return False
+    print("Continuing in an administrator window...")
+    return True
+
+
+def _win_driverless():
+    """Instance IDs of present NDEV devices that don't currently use WinUSB."""
+    api = _win_api()
+    hdi, devs = _win_ndev_devices(api)
+    try:
+        return [inst for _, _, inst, svc in devs if svc.lower() != "winusb"]
+    finally:
+        api["SetupDiDestroyDeviceInfoList"](hdi)
+
+
+def _win_run_elevated_setup(timeout=90):
+    """Run 'undev.py setup' as administrator, wait for it, return True if it ran.
+    Windows shows its admin prompt; the setup window opens minimized and closes itself."""
+    import ctypes
+    from ctypes import wintypes
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        api = _win_api()
+        hdi, devs = _win_ndev_devices(api)
+        try:
+            for _, dev, inst, svc in devs:
+                if svc.lower() != "winusb":
+                    _win_install_winusb(api, hdi, dev)
+        finally:
+            api["SetupDiDestroyDeviceInfoList"](hdi)
+        _win_rescan(api)
+        return True
+
+    class SEI(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG),
+                    ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                    ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                    ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                    ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
+                    ("hProcess", wintypes.HANDLE)]
+    sei = SEI()
+    sei.cbSize = ctypes.sizeof(sei)
+    sei.fMask = 0x40                    # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = sys.executable
+    sei.lpParameters = '"%s" setup' % os.path.abspath(sys.argv[0])
+    sei.nShow = 7                       # SW_SHOWMINNOACTIVE
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
+        return False                    # prompt declined or failed
+    ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, int(timeout * 1000))
+    ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+    return True
+
+
+def _win_reattach(log, why):
+    """If Windows left NDEV devices without WinUSB, reassign it (admin prompt).
+    Returns True if anything was attempted."""
+    try:
+        missing = _win_driverless()
+    except Exception as e:
+        log("       (couldn't check Windows drivers: %s)" % e)
+        return False
+    if not missing:
+        return False
+    log("       %s: Windows left %d NDEV device(s) without the WinUSB driver;\n"
+        "       reattaching it" % (why, len(missing)))
+    if not _win_run_elevated_setup():
+        log("       administrator prompt was declined or failed; run 'python undev.py setup'")
+        return False
+    time.sleep(1.0)
+    left = _win_driverless()
+    log("       WinUSB reattached" if not left else
+        "       %d device(s) still without WinUSB" % len(left))
+    return True
+
+
+def cmd_setup(args, fw):
+    if sys.platform.startswith("linux"):
+        _setup_linux(args.remove)
+    elif os.name == "nt":
+        try:
+            _setup_windows(args.remove)
+        finally:
+            if args.pause:
+                input("\nPress Enter to close this window.")
+    else:
+        print("No driver setup is needed on this system; libusb can use the NDEV directly.")
+
+
+# --------------------------------------------------------------------------
+# Device discovery / bring-up
+# --------------------------------------------------------------------------
+def find_devices():
+    usb = _usb()
+    devs = []
+    try:
+        for pid in (PID_DI, PID_EXI):
+            for d in usb.core.find(find_all=True, idVendor=NINTENDO_VID, idProduct=pid,
+                                   backend=_backend()):
+                devs.append(d)
+    except usb.core.NoBackendError:
+        sys.exit("no libusb library found.  Install it with:  pip install libusb-package\n"
+                 "(on Linux, your distribution's libusb-1.0 package also works)")
+    return devs
+
+
+def keep_usb_ids(image, pid, bcd):
+    """Patch the program's USB device descriptor to report `bcd` (the chip's
+    pre-program bcdDevice).  Windows ties a manually assigned WinUSB driver to
+    the exact hardware ID, which includes the revision; if the ID changed after
+    loading, Windows would drop WinUSB and undev could no longer see the chip.
+    Returns (patched_image, number_of_descriptors_patched)."""
+    img = bytearray(image)
+    sig = b"\x7e\x05" + bytes((pid & 0xFF, pid >> 8))
+    n, i = 0, img.find(b"\x12\x01")
+    while i >= 0:
+        if img[i + 8:i + 12] == sig:
+            img[i + 12] = bcd & 0xFF
+            img[i + 13] = bcd >> 8
+            n += 1
+        i = img.find(b"\x12\x01", i + 1)
+    return bytes(img), n
+
+
+def _kind(dev):
+    if dev.pid == PID_DI:
+        return "DI TO USB"
+    return "Mr. EXI" if dev.exi_type == 2 else "EXI TO USB"
+
+
+def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
+    """Download FX2 firmware where needed, wait for re-enumeration, then load FPGAs.
+    Returns True if every connected function ended up ready."""
+    log = print if verbose else (lambda *a: None)
+    if os.name == "nt":
+        _win_reattach(log, "before loading")
+    devs = [FX2Device(d) for d in find_devices()]
+    if not devs:
+        log("No NDEV USB devices found. Is the NDEV on, with its USB cables connected?\n"
+            "(On Windows, run 'python undev.py setup' first.)")
+        return False
+    for dev in devs:
+        log("found  %-10s  %s" % (_kind(dev), dev.describe()))
+
+    # 1. USB chip programs
+    loaded = []
+    for dev in devs:
+        if dev.firmware_running:
+            continue
+        if dev.pid == PID_DI:
+            image = fw.get("di_fx2")
+        else:
+            image = fw.get("exi_fx2_type2" if dev.exi_type == 2 else "exi_fx2_type1")
+        log("load   %-10s  USB chip program, %d bytes" % (_kind(dev), len(image)))
+        if os.name == "nt":
+            image, n = keep_usb_ids(image, dev.pid, dev.bcd)
+            if n:
+                log("       keeping USB ID revision %04X so Windows keeps the WinUSB driver" % dev.bcd)
+        try:
+            dev.dev.set_configuration()
+        except Exception:
+            pass
+        try:
+            dev.load_fx2_firmware(image)
+        except Exception as e:
+            log("ERROR: %s: upload failed: %s" % (_kind(dev), e))
+            log("       (the chip was left halted; power-cycle the NDEV before retrying)")
+            return False
+        log("       written and verified, starting it")
+        loaded.append(_kind(dev))
+
+    # 2. wait for the loaded chips to come back running their program
+    if loaded:
+        log("wait   for the USB chips to reconnect (up to %d s)" % settle)
+        start = time.time()
+        deadline = start + settle
+        last = None
+        reattached = 0
+        while True:
+            time.sleep(0.5)
+            now = {}
+            for d in find_devices():
+                x = FX2Device(d)
+                now[_kind(x)] = "ready" if x.firmware_running else "no program"
+            state = ", ".join("%s: %s" % (k, now.get(k, "not present")) for k in loaded)
+            if state != last:
+                log("       %s" % state)
+                last = state
+            needed = [k for k in loaded if k != "EXI TO USB"]
+            if all(now.get(k) == "ready" for k in needed):
+                break
+            # Windows drops the hand-assigned WinUSB driver whenever a chip
+            # reconnects; once they've had time to reappear, put it back.
+            if (os.name == "nt" and reattached < 2 and time.time() - start > 3.0
+                    and any(k not in now for k in loaded)):
+                if _win_reattach(log, "after reconnect"):
+                    reattached += 1
+                    deadline = time.time() + settle
+                    last = None
+            if time.time() > deadline:
+                log("WARNING: not every required USB chip came back running its program.\n"
+                    "  If a device is 'not present', Windows may still be installing it, or it\n"
+                    "  needs its driver: run 'python undev.py setup', then 'init' again.")
+                break
+
+    # 3. FPGAs: DI's own, and the shared EXI FPGA through Mr. EXI
+    ok = True
+    present = {}
+    for d in find_devices():
+        dev = FX2Device(d)
+        kind = _kind(dev)
+        if kind == "EXI TO USB" and not dev.firmware_running:
+            present[kind] = "program not running (optional; only needed for debug output)"
+            continue
+        present[kind] = "program running" if dev.firmware_running else "NO PROGRAM"
+        if not dev.firmware_running:
+            ok = False
+            continue
+        if kind == "EXI TO USB":
+            continue
+        name = "DI FPGA" if kind == "DI TO USB" else "EXI FPGA"
+        dev.open()
+        try:
+            status = dev.vin(REQ_FPGA, FPGA_STATUS, 0, 1)[0]
+            if status and not force_fpga:
+                log("fpga   %-10s  %s status reads DONE (0x%02X): already configured, skipped\n"
+                    "       (if the NDEV still won't boot, run 'init --force-fpga')" % (kind, name, status))
+                present[kind] += ", " + name + " reported done"
+                continue
+            bit = fw.get("di_fpga" if kind == "DI TO USB" else "exi_fpga")
+            log("fpga   %-10s  loading %s (%d bytes)%s" % (
+                kind, name, len(bit), " [forced]" if status else ""))
+            try:
+                dev.configure_fpga(bit)
+                log("       %s: DONE" % name)
+                present[kind] += ", " + name + " loaded"
+            except RuntimeError as e:
+                log("ERROR: %s: %s" % (name, e))
+                present[kind] += ", " + name + " FAILED"
+                ok = False
+        finally:
+            dev.close()
+
+    # 4. summary
+    log("\nSummary:")
+    for kind in ("DI TO USB", "Mr. EXI", "EXI TO USB"):
+        missing = "DID NOT COME BACK after loading" if kind in loaded else "not connected"
+        log("  %-10s  %s" % (kind, present.get(kind, missing)))
+    if any(k not in present for k in loaded if k != "EXI TO USB"):
+        ok = False
+    elif "DI TO USB" not in present:
+        log("  -> DI TO USB isn't connected: the console will see no disc drive.")
+        ok = False
+    if "Mr. EXI" not in present and "Mr. EXI" not in loaded:
+        log("  -> Mr. EXI isn't connected: the EXI FPGA can't be loaded and 'reset' won't work.")
+    return ok
+
+
+def pick(pid, serial=None, exi_type=None):
+    for d in find_devices():
+        if d.idProduct != pid:
+            continue
+        cls = DIBridge if pid == PID_DI else ExiBridge
+        dev = cls(d)
+        if not dev.firmware_running:
+            continue
+        if exi_type is not None and dev.exi_type != exi_type:
+            continue
+        if serial is not None:
+            dev.open() if pid == PID_EXI else FX2Device.open(dev)
+            if dev.serial_number() != serial:
+                dev.close()
+                continue
+        return dev
+    return None
+
+
+# --------------------------------------------------------------------------
+# Disc image
+# --------------------------------------------------------------------------
+class DiscImage:
+    """Raw disc image.  header=0x8000 mimics DlfFile.dll's handling of .gcm/.rvm."""
+
+    def __init__(self, path, header=0, disc_size=None):
+        self.f = open(path, "rb")
+        self.header = header
+        self.f.seek(0, 2)
+        self.data_size = self.f.tell() - header
+        self.size = disc_size if disc_size else self.data_size
+
+    def read(self, offset, length):
+        """Returns (data, ok).  Bytes past the end of the file are zeros."""
+        out = b""
+        if offset < self.data_size:
+            self.f.seek(self.header + offset)
+            out = self.f.read(min(length, self.data_size - offset))
+        ok = offset + length <= self.size
+        if len(out) < length:
+            out += b"\x00" * (length - len(out))
+        return out, ok
+
+    def describe(self):
+        return ["raw image, %d bytes of data, header skip %#x" % (self.data_size, self.header)]
+
+
+class RpfError(Exception):
+    pass
+
+
+class RpfImage:
+    """
+    .rpf "packed" development disc (format worked out from two sample files).
+
+    A sparse copy of an unencrypted, unhashed Wii development disc:
+
+      0x00 u32 LE  magic 0xE0F92B6A
+      0x08 u32 LE  table offset (0x20)
+      0x10 u32 LE  0x20 in every sample (meaning unknown)
+      0x14 u32 LE  entry count N (includes a final end marker)
+      0x18 u32 LE  data base = table offset + 24*N
+      table        N x {u64 address, u64 data offset, u64 length}, little-endian
+      data base +0 raw disc bytes 0 .. (entry 0's data offset), i.e. disc header,
+                   partition table, update partition, game partition header
+      then         each entry's bytes, back to back in table order
+
+    Entry addresses are offsets inside the game partition's data area
+    (entry 0 = its system area: boot.bin, bi2, apploader, DOL, FST); data
+    offsets are relative to the data base.  The last entry is an end marker
+    (address 0xFF7C0000, so partition data start + address = 4 GiB).
+    Partition data is assumed to be contiguous on the emulated disc (the disc
+    header disables hashing and encryption) - not yet confirmed on hardware.
+    """
+
+    MAGIC = 0xE0F92B6A
+    ENTRY = struct.Struct("<3Q")
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "rb")
+        self.f.seek(0, 2)
+        self.file_size = self.f.tell()
+        self.f.seek(0)
+        hdr = self.f.read(0x20)
+        if len(hdr) < 0x20:
+            raise RpfError("file too short for an .rpf header")
+        w = struct.unpack("<8I", hdr)
+        if w[0] != self.MAGIC:
+            raise RpfError("not an .rpf (magic %08X)" % w[0])
+        self.table_off, self.count, self.base = w[2], w[5], w[6]
+        self.unknown_10 = w[4]
+        if self.count < 2 or self.base != self.table_off + self.ENTRY.size * self.count:
+            raise RpfError("inconsistent header: %d entries, table %#x, data base %#x"
+                           % (self.count, self.table_off, self.base))
+        self.f.seek(self.table_off)
+        raw = self.f.read(self.ENTRY.size * self.count)
+        ents = [self.ENTRY.unpack_from(raw, i * self.ENTRY.size) for i in range(self.count)]
+        self.end_marker = ents[-1]
+        self.entries = ents[:-1]
+        if self.end_marker[1] + self.base != self.file_size:
+            raise RpfError("end marker does not point at the end of the file "
+                           "(%#x + %#x != %#x)" % (self.end_marker[1], self.base, self.file_size))
+        for a, b in zip(self.entries, ents[1:]):
+            if a[1] + a[2] != b[1]:
+                raise RpfError("entry data is not contiguous at data offset %#x" % a[1])
+        # raw disc prefix = everything before the first entry's data
+        self.prefix_len = self.entries[0][1]
+        self.part_data = self._find_game_partition_data()
+        self.size = self.part_data + self.end_marker[0]
+        self.sorted = sorted(self.entries)
+        self.starts = [e[0] for e in self.sorted]
+        for a, b in zip(self.sorted, self.sorted[1:]):
+            if a[0] + a[2] > b[0]:
+                raise RpfError("entries overlap at partition offset %#x" % b[0])
+
+    # -- raw access -------------------------------------------------------
+    def _raw(self, off, n):
+        self.f.seek(self.base + off)
+        return self.f.read(n)
+
+    def _find_game_partition_data(self):
+        """Disc offset where the game partition's data starts (0x840000 in the samples)."""
+        try:
+            cnt, tbl = struct.unpack(">II", self._raw(0x40000, 8))
+            tbl <<= 2
+            for i in range(min(cnt, 8)):
+                po, ptype = struct.unpack(">II", self._raw(tbl + 8 * i, 8))
+                if ptype == 0:
+                    part = po << 2
+                    doff = struct.unpack(">I", self._raw(part + 0x2B8, 4))[0] << 2
+                    if 0 < part + doff <= self.prefix_len + 0x100000:
+                        return part + doff
+        except struct.error:
+            pass
+        return self.prefix_len            # fall back to what the layout implies
+
+    def read_partition(self, poff, length):
+        """Bytes from the game partition's data area; gaps read as zeros."""
+        out = bytearray(length)
+        end = poff + length
+        i = max(0, bisect.bisect_right(self.starts, poff) - 1)
+        while i < len(self.sorted):
+            addr, doff, ln = self.sorted[i]
+            if addr >= end:
+                break
+            lo, hi = max(poff, addr), min(end, addr + ln)
+            if lo < hi:
+                self.f.seek(self.base + doff + (lo - addr))
+                chunk = self.f.read(hi - lo)
+                out[lo - poff:lo - poff + len(chunk)] = chunk
+            i += 1
+        return bytes(out)
+
+    # -- DiscImage interface ----------------------------------------------
+    def read(self, offset, length):
+        """Returns (data, ok) for absolute disc offsets, like DiscImage.read."""
+        out = bytearray()
+        pos, end = offset, offset + length
+        while pos < end:
+            if pos < self.prefix_len and pos < self.part_data:
+                n = min(end, self.prefix_len, self.part_data) - pos
+                chunk = self._raw(pos, n)
+                out += chunk + b"\x00" * (n - len(chunk))
+            elif pos >= self.part_data:
+                out += self.read_partition(pos - self.part_data, end - pos)
+                pos = end
+                break
+            else:                         # between prefix and partition data
+                n = min(end, self.part_data) - pos
+                out += b"\x00" * n
+            pos += n
+        return bytes(out), offset + length <= self.size
+
+    # -- inspection -------------------------------------------------------
+    def disc_header(self):
+        h = self._raw(0, 0x80)
+        return {"game_id": h[0:6].decode("ascii", "replace"),
+                "wii_magic": struct.unpack(">I", h[0x18:0x1C])[0] == 0x5D1C9EA3,
+                "title": h[0x20:0x60].split(b"\0")[0].decode("latin-1"),
+                "hash_disabled": h[0x60] != 0, "crypto_disabled": h[0x61] != 0}
+
+    def fst_files(self):
+        """[(partition offset, length, path)] from the game partition's FST."""
+        boot = self.read_partition(0, 0x440)
+        dol, fst, fst_size = (x << 2 for x in struct.unpack(">III", boot[0x420:0x42C]))
+        fstb = self.read_partition(fst, fst_size)
+        n = struct.unpack(">I", fstb[8:12])[0]
+        strtab = 12 * n
+        files, stack = [], [(n, "")]
+        for i in range(1, n):
+            while stack and i >= stack[-1][0]:
+                stack.pop()
+            t, o, l = struct.unpack(">III", fstb[12 * i:12 * i + 12])
+            name = fstb[strtab + (t & 0xFFFFFF):].split(b"\0")[0].decode("latin-1")
+            parent = stack[-1][1] if stack else ""
+            if t >> 24:
+                stack.append((l, parent + name + "/"))
+            else:
+                files.append((o << 2, l, parent + name))
+        return files, (dol, fst, fst_size)
+
+    def verify(self):
+        """Cross-check the table against the FST. Returns a list of problems."""
+        problems = []
+        if self.entries[0][0] != 0:
+            problems.append("first entry is not the partition system area")
+        files, (dol, fst, fst_size) = self.fst_files()
+        if fst + fst_size > self.entries[0][2] and self.entries[0][0] == 0:
+            problems.append("FST extends past the system-area entry")
+        for off, ln, name in files:
+            if ln == 0:
+                continue
+            i = bisect.bisect_right(self.starts, off) - 1
+            if i < 0 or not (self.sorted[i][0] <= off and off + ln <= self.sorted[i][0] + self.sorted[i][2]):
+                problems.append("file not covered by an entry: %s" % name)
+        return problems, len(files)
+
+    def describe(self):
+        h = self.disc_header()
+        lines = ["packed development disc (.rpf)",
+                 "  game id %s  title %r" % (h["game_id"], h["title"]),
+                 "  Wii disc magic %s, hashing %s, encryption %s" % (
+                     "ok" if h["wii_magic"] else "MISSING",
+                     "off" if h["hash_disabled"] else "ON",
+                     "off" if h["crypto_disabled"] else "ON"),
+                 "  %d entries + end marker, data base %#x, raw disc prefix %#x bytes" % (
+                     len(self.entries), self.base, self.prefix_len),
+                 "  game partition data at disc %#x, emulated disc size %#x" % (
+                     self.part_data, self.size)]
+        if not (h["hash_disabled"] and h["crypto_disabled"]):
+            lines.append("  WARNING: disc header enables hashing/encryption; undev serves it as-is")
+        return lines
+
+
+def open_image(path, header=0, disc_size=None):
+    """Picks the right reader for a disc source."""
+    with open(path, "rb") as f:
+        head = f.read(4)
+    if len(head) == 4 and struct.unpack("<I", head)[0] == RpfImage.MAGIC:
+        return RpfImage(path)
+    return DiscImage(path, header=header, disc_size=disc_size)
+
+
+# --------------------------------------------------------------------------
+# DI drive emulator (behaviour of ODEM.exe's disc-command thread)
+# --------------------------------------------------------------------------
+class DriveEmulator:
+
+    def __init__(self, di, image, loaded=True, verbose=False):
+        self.di = di
+        self.img = image
+        self.verbose = verbose
+        self.state = ST_ID_NOT_READ if loaded else ST_NO_DISC
+        self.cover = 0 if loaded else 1     # value returned by RequestDiscStatus
+        self.base = 0                       # set by 0xD9 "Offset"
+        self.last_error = 0
+        self.err = None                     # per-command result (None = untouched)
+        self.pending = None                 # [offset, remaining, subcmd] for 0xA8
+        self.id_just_read = False           # gates 0xE4 AudioBufferConfig
+        self.audio_cfg = False
+        self.running = True
+
+    def log(self, *a):
+        if self.verbose:
+            print(*a)
+
+    # lifecycle -------------------------------------------------------------
+    def start(self):
+        d = self.di
+        d.ack_status(0xFFFF)
+        d.set_control(0x3E)
+        d.di_fifo_clear()
+        d.di_fifo_enable(True)
+        d.ai_fifo_enable(False)
+        d.ai_fifo_clear()
+        if self.cover == 1:
+            d.control_ex(0, 0x08)       # cover open
+        else:
+            d.control_ex(0x08, 0)       # cover closed
+        print("DI bridge ready, FPGA version %d, image %d bytes" % (
+            d.fpga_version, self.img.size))
+
+    def on_di_reset(self):
+        self.log("DI reset from console")
+        if self.state in (ST_READY, ST_DISC_CHANGED, ST_MOTOR_STOPPED):
+            self.state = ST_ID_NOT_READ
+        self.pending = None
+        self.err = None
+        self.last_error = 0
+        self.id_just_read = False
+        self.audio_cfg = False
+        d = self.di
+        d.di_fifo_clear()
+        d.di_fifo_enable(True)
+        d.ai_fifo_clear()
+        d.ai_fifo_enable(True)
+        d.control_ex(0x06, 0x80)
+
+    def poll_once(self):
+        """One iteration of ODEM's loop. Returns True if something happened."""
+        d = self.di
+        cmd, regs = d.snapshot()
+        st, fifo = regs[DI_STATUS // 2], regs[DI_FIFO_CTL // 2]
+        busy = True
+        if not st & 0x01:
+            d.ack_status(0x01)
+        elif not st & 0x02:
+            d.ack_status(0x02)
+        elif not st & 0x04:
+            d.ack_status(0x04)
+        elif not st & 0x10:
+            d.ack_status(0x10)
+        elif d.fpga_version < 3 and not st & 0x20 and self.pending is None:
+            d.legacy_response_end()
+        elif not st & 0x40:
+            d.ack_status(0x40)
+            self.on_di_reset()
+        elif self.pending is not None:
+            if fifo & 0x40:
+                self.pump()
+        elif not st & 0x80:
+            d.ack_status(0x80)
+            self.dispatch(cmd)
+        else:
+            busy = False
+        if self.err is not None:
+            if self.err:
+                self.log("  -> error %06X" % self.err)
+                d.control_ex(0, 0x04)       # assert ERROR
+                d.control_ex(0, 0x80)       # end the command
+            self.last_error = self.err
+            self.err = None
+        return busy
+
+    def run(self):
+        idle_since = time.time()
+        while self.running:
+            if self.poll_once():
+                idle_since = time.time()
+            elif time.time() - idle_since > 0.2:
+                time.sleep(0.02)
+
+    # helpers ---------------------------------------------------------------
+    def reply(self, data):
+        self.di.write_di_fifo(data)
+
+    def state_error(self):
+        return {ST_COVER_OPEN: E_MEDIUM_NOT_PRESENT, ST_NO_DISC: E_MEDIUM_NOT_PRESENT,
+                ST_DISC_CHANGED: E_MEDIUM_CHANGED, ST_MOTOR_STOPPED: E_MOTOR_STOPPED,
+                ST_ID_NOT_READ: E_DISC_ID_NOT_READ}.get(self.state)
+
+    # data pump for 0xA8 ------------------------------------------------------
+    def pump(self):
+        off, rem, sub = self.pending
+        chunk = min(rem, 0x8000 - (off & 0x7FFF))
+        data, ok = self.img.read(off, chunk)
+        self.reply(data)
+        off += chunk
+        rem -= chunk
+        if not ok:
+            self.err = E_END_OF_USER_AREA
+            rem = 0
+        if rem:
+            self.pending = [off, rem, sub]
+            return
+        self.pending = None
+        if self.err in (None, 0) and self.last_error == 0:
+            if sub == 1:
+                self.state = ST_READY
+                self.id_just_read = True
+            else:
+                self.id_just_read = False
+
+    # command dispatch ----------------------------------------------------
+    def dispatch(self, c):
+        self.di.control_ex(0x04, 0)         # de-assert ERROR for the new command
+        op = c[0]
+        self.log("DICMD " + " ".join("%02X" % b for b in c))
+        h = {0x12: self.c_inquiry, 0xA8: self.c_read, 0xAB: self.c_seek,
+             0xE0: self.c_request_error, 0xE1: self.c_audio_stream,
+             0xE2: self.c_audio_status, 0xE3: self.c_stop_motor,
+             0xE4: self.c_audio_buffer_config, 0xD9: self.c_offset,
+             0xDB: self.c_disc_status, 0xDC: self.c_zero4, 0xDD: self.c_set_max_rotation,
+             0xDF: self.c_ser_meas, 0xDA: self.c_disc_info, 0xD2: self.c_stop_laser,
+             0xD0: self.c_dvd_video, 0xD1: self.c_dvd_video, 0xAD: self.c_dvd_video,
+             0xA4: self.c_dvd_video}.get(op)
+        if c[0] == 0xF0 and c[1] == 0xFF:
+            return self.c_test(c)
+        if h is None:
+            # ODEM forwards unknown opcodes to DiExtension.dll clients; with no
+            # client attached we answer "invalid command" instead of hanging.
+            self.err = E_INVALID_COMMAND
+            return
+        h(c)
+
+    @staticmethod
+    def be32(b):
+        return struct.unpack(">I", bytes(b))[0]
+
+    def c_inquiry(self, c):
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(bytes([0x00, 0x00, 0x02, 0x01, 0x20, 0x02, 0x11, 0x30]) + b"\x00" * 24)
+
+    def c_read(self, c):
+        off = (self.be32(c[4:8]) << 2) + self.base
+        length = self.be32(c[8:12]) & ~0x1F
+        sub = c[3] >> 6                    # 1 = "read disc ID" (A8 00 00 40 ...)
+        if length == 0 or c[1] or c[2] or (c[3] & 0x3F):
+            self.err = E_INVALID_FIELD
+            return
+        if self.state != ST_READY and not (self.state == ST_ID_NOT_READ and sub == 1):
+            self.err = self.state_error()
+            return
+        if off >= self.img.size:
+            self.err = E_LBA_OUT_OF_RANGE
+            return
+        self.log("  read %010X len %X sub %d" % (off, length, sub))
+        self.err = 0
+        self.pending = [off, length, sub]
+
+    def c_seek(self, c):
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        if self.state != ST_READY:
+            self.err = self.state_error()
+            return
+        off = (self.be32(c[4:8]) << 2) + self.base
+        if off >= self.img.size:
+            self.err = E_LBA_OUT_OF_RANGE
+            return
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_request_error(self, c):
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        e = self.last_error
+        self.reply(bytes([self.state, (e >> 16) & 0xFF, (e >> 8) & 0xFF, e & 0xFF]))
+        self.last_error = 0
+
+    def c_stop_motor(self, c):
+        if (c[1] & 0xED) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        if c[1] & 0x02:                    # eject
+            if self.state != ST_COVER_OPEN:
+                self.state = ST_COVER_OPEN
+        elif self.state in (ST_READY, ST_ID_NOT_READ):
+            self.state = ST_MOTOR_STOPPED
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_offset(self, c):
+        if (c[1] & 0x7F) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        if c[1] & 0x80:
+            self.reply(struct.pack(">I", (self.base >> 2) & 0xFFFFFFFF))
+            return
+        self.base = (self.be32(c[4:8]) & 0xFFFF8000) << 2
+        self.di.ai_fifo_enable(False)
+        self.di.ai_fifo_clear()
+        self.reply(b"\x00" * 4)
+
+    def c_audio_buffer_config(self, c):
+        if not self.id_just_read:
+            self.err = E_INVALID_COMMAND
+            return
+        hi = c[3] >> 4
+        if (c[1] & 0xFE) or c[2] or hi > 2:
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        if not c[1] & 1:
+            self.audio_cfg = False
+            self.reply(b"\x00" * 4)
+            return
+        self.audio_cfg = True
+        lo = c[3] & 0x0F or 10
+        self.reply(b"\x00\x00\x00\x01" if not 4 <= lo <= 10 else b"\x00" * 4)
+
+    def c_audio_status(self, c):
+        if (c[1] & 0xFC) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        if self.state != ST_READY:
+            self.err = self.state_error()
+            return
+        if not self.audio_cfg:
+            self.err = E_AUDIO_BUFFER_NOT_SET
+            return
+        self.err = 0
+        self.reply(b"\x00" * 4)            # streaming audio is not emulated here
+
+    def c_audio_stream(self, c):
+        if (c[1] & 0xFC) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        if self.state != ST_READY:
+            self.err = self.state_error()
+            return
+        if not self.audio_cfg:
+            self.err = E_AUDIO_BUFFER_NOT_SET
+            return
+        if c[1] & 3 in (2, 3):
+            self.err = E_INVALID_AUDIO_CMD
+            return
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_disc_status(self, c):
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(struct.pack(">I", self.cover))
+
+    def c_zero4(self, c):                  # 0xDC RequestRetryNumber
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_set_max_rotation(self, c):
+        if (c[1] & 3) == 3 or (c[1] & 0xFC) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_ser_meas(self, c):
+        if (c[1] & 0xFC) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(b"\x00" * 12)
+
+    def c_disc_info(self, c):
+        if any(c[1:4]):
+            self.err = E_INVALID_FIELD
+            return
+        self.err = 0
+        self.reply(b"\x00" * 64)
+
+    def c_stop_laser(self, c):
+        self.err = 0
+        self.reply(b"\x00" * 4)
+
+    def c_dvd_video(self, c):              # 0xD0/0xD1/0xAD/0xA4: not available
+        if self.state != ST_READY and self.state_error() is not None:
+            self.err = self.state_error()
+        else:
+            self.err = E_INVALID_COMMAND
+
+    def c_test(self, c):                   # F0 FF 00 0x: ODEM's cover/eject test hooks
+        actions = {0: (0, 0x08), 1: (0x08, 0), 2: (0, 0x10), 3: (0x10, 0)}
+        if c[2] == 0 and c[3] in actions:
+            self.di.control_ex(*actions[c[3]])
+            self.reply(b"\x00" * 4)
+        else:
+            self.err = E_INVALID_COMMAND
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def cmd_list(args, fw):
+    devs = find_devices()
+    if not devs:
+        print("no NDEV USB functions found (VID 057E, PID 0301/0302)")
+    for d in devs:
+        print(FX2Device(d).describe())
+    if os.name == "nt":
+        try:
+            _win_report()
+        except Exception as e:      # diagnostics only; never fatal
+            print("(Windows device report unavailable: %s)" % e)
+
+
+# Windows device problem codes worth naming (CM_PROB_*)
+_WIN_PROBLEMS = {0: "OK", 1: "not configured", 10: "cannot start", 18: "reinstall needed",
+                 22: "disabled", 24: "not present / not working", 28: "NO DRIVER",
+                 43: "STOPPED (device reported a problem, e.g. descriptor request failed)",
+                 45: "not connected"}
+
+
+def _win_report():
+    """Print Windows' own view of NDEV-related USB devices (what libusb may hide)."""
+    api = _win_api()
+    ct = api["ctypes"]
+    SPDRP_DEVICEDESC, SPDRP_HARDWAREID, SPDRP_SERVICE = 0x0, 0x1, 0x4
+    hdi = api["SetupDiGetClassDevsW"](None, "USB", None, 0x2 | 0x4)   # PRESENT | ALLCLASSES
+    if not hdi or hdi == ct.c_void_p(-1).value:
+        raise OSError("SetupDiGetClassDevs failed")
+    rows, i = [], 0
+    try:
+        while True:
+            dev = api["SP_DEVINFO_DATA"]()
+            dev.cbSize = ct.sizeof(dev)
+            if not api["SetupDiEnumDeviceInfo"](hdi, i, ct.byref(dev)):
+                break
+            i += 1
+            ids = _win_prop(api, hdi, dev, SPDRP_HARDWAREID)
+            up = " ".join(ids).upper()
+            if not ("VID_057E" in up or "DEVICE_DESCRIPTOR_FAILURE" in up or
+                    "VID_0000&PID_0002" in up or "VID_04B4&PID_8613" in up):
+                continue
+            desc = (_win_prop(api, hdi, dev, SPDRP_DEVICEDESC) or ["?"])[0]
+            svc = (_win_prop(api, hdi, dev, SPDRP_SERVICE) or ["none"])[0]
+            status, problem = api["DWORD"](0), api["DWORD"](0)
+            r = api["CM_Get_DevNode_Status"](ct.byref(status), ct.byref(problem), dev.DevInst, 0)
+            prob = _WIN_PROBLEMS.get(problem.value, "problem %d" % problem.value) if r == 0 else "status unknown"
+            rows.append((ids[0] if ids else "?", desc, svc, prob))
+    finally:
+        api["SetupDiDestroyDeviceInfoList"](hdi)
+    print("\nWindows sees:")
+    if not rows:
+        print("  no NDEV-related USB devices")
+    for hw, desc, svc, prob in rows:
+        print("  %-40s %-28s driver=%-8s %s" % (hw, desc[:28], svc, prob))
+
+
+def cmd_info(args, fw):
+    for d in find_devices():
+        cls = DIBridge if d.idProduct == PID_DI else ExiBridge
+        dev = cls(d)
+        line = dev.describe()
+        if dev.firmware_running:
+            FX2Device.open(dev)
+            try:
+                sn = dev.serial_number()
+                line += "  S/N=%s" % ("%08X" % sn if sn is not None else "?")
+                if dev.pid == PID_DI or dev.exi_type == 2:
+                    if dev.fpga_configured():
+                        reg = DI_FPGA_VER if dev.pid == PID_DI else EXI_FPGA_VER
+                        line += "  FPGA ver %d" % dev.reg_read1(reg)
+                    else:
+                        line += "  FPGA not configured"
+            finally:
+                dev.close()
+        print(line)
+
+
+def cmd_reset(args, fw):
+    exi = pick(PID_EXI, args.serial, exi_type=2)
+    if exi is None:
+        sys.exit("no initialised 'Mr. EXI' device found (run 'init' first)")
+    exi.open()
+    exi.reset_cpu()
+    exi.close()
+    print("NDEV CPU reset pulsed")
+
+
+def cmd_inspect(args, fw):
+    try:
+        img = open_image(args.image, header=args.header)
+    except (OSError, RpfError) as e:
+        sys.exit("cannot open %s: %s" % (args.image, e))
+    for line in img.describe():
+        print(line)
+    if isinstance(img, RpfImage):
+        if args.entries:
+            print("  %-12s %-12s %-10s" % ("partition", "data offset", "length"))
+            for a, d, l in img.entries:
+                print("  %#-12x %#-12x %#-10x" % (a, d, l))
+        if args.verify:
+            problems, nfiles = img.verify()
+            if problems:
+                for p in problems:
+                    print("  PROBLEM: " + p)
+                sys.exit(1)
+            print("  verify: all %d files in the FST are covered by table entries" % nfiles)
+
+
+def cmd_serve(args, fw):
+    di = pick(PID_DI, args.serial)
+    if di is None:
+        sys.exit("no initialised DI device found (run 'init' first)")
+    try:
+        img = open_image(args.image, header=args.header, disc_size=args.disc_size)
+    except (OSError, RpfError) as e:
+        sys.exit("cannot open %s: %s" % (args.image, e))
+    for line in img.describe():
+        print(line)
+    di.open()
+    emu = DriveEmulator(di, img, loaded=True, verbose=args.verbose)
+    emu.start()
+    if args.reset:
+        exi = pick(PID_EXI, args.serial, exi_type=2)
+        if exi is None:
+            print("WARNING: no Mr. EXI device - cannot reset; press RESET on the NDEV")
+        else:
+            exi.open()
+            exi.reset_cpu()
+            exi.close()
+            print("NDEV reset - console should now boot from the emulated disc")
+    try:
+        emu.run()
+    except KeyboardInterrupt:
+        print("stopped")
+    except _usb().core.USBError as e:
+        sys.exit("NDEV disconnected (powered off or USB cable unplugged): stopped serving.\n"
+                 "(USB error: %s)  After powering it back on, run 'init' again." % e.strerror)
+    finally:
+        try:
+            di.close()
+        except Exception:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="undev", description=__doc__.split("\n\n")[0].strip())
+    ap.add_argument("--drivers", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    help="folder with Nintendo's ND-Drivers-* folders, or one above it "
+                         "(default: the folder above this script)")
+    ap.add_argument("--di-fpga", choices=("2009", "2007"), default="2009",
+                    help="DI FPGA bitstream: 2009 (64-bit driver) or 2007 (32-bit driver)")
+    ap.add_argument("--serial", type=lambda s: int(s, 16), help="NDEV serial (hex) to use")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("setup", help="one-time driver setup (Windows: WinUSB; Linux: udev rule)")
+    st.add_argument("--remove", action="store_true", help="undo the setup")
+    st.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
+    sub.add_parser("list")
+    sub.add_parser("info")
+    ini = sub.add_parser("init", help="load the USB chip programs and FPGAs")
+    ini.add_argument("--force-fpga", action="store_true",
+                     help="load the FPGAs even if their status reads 'configured'")
+    ini.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
+    sub.add_parser("reset")
+    e = sub.add_parser("extract")
+    e.add_argument("out_dir")
+    s = sub.add_parser("serve")
+    s.add_argument("image")
+    s.add_argument("--header", type=lambda v: int(v, 0), default=0,
+                   help="bytes to skip at file start (0x8000 = how DlfFile.dll reads .gcm/.rvm)")
+    s.add_argument("--disc-size", type=lambda v: int(v, 0),
+                   help="report this disc size (zero-fill past end of file)")
+    s.add_argument("--reset", action="store_true", help="pulse NDEV reset after loading")
+    s.add_argument("-v", "--verbose", action="store_true")
+    i = sub.add_parser("inspect", help="describe a disc source without touching the NDEV")
+    i.add_argument("image")
+    i.add_argument("--header", type=lambda v: int(v, 0), default=0)
+    i.add_argument("--verify", action="store_true",
+                   help=".rpf: check every FST file against the table")
+    i.add_argument("--entries", action="store_true", help=".rpf: list the table")
+    args = ap.parse_args()
+    fw = FirmwareStore(args.drivers, args.di_fpga)
+    if args.cmd == "extract":
+        fw.extract_all(args.out_dir)
+    elif args.cmd == "init":
+        if os.name == "nt" and _win_elevate_self():
+            return
+        try:
+            ok = bring_up(fw, force_fpga=args.force_fpga)
+        finally:
+            if args.pause:
+                input("\nPress Enter to close this window.")
+        sys.exit(0 if ok else 1)
+    else:
+        {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
+         "inspect": cmd_inspect, "setup": cmd_setup}[args.cmd](args, fw)
+
+
+if __name__ == "__main__":
+    main()

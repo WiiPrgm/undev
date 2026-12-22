@@ -1,0 +1,27 @@
+# Nintendo files must never be committed: firmware, drivers, SDKs, disc images
+*.rpf
+*.rvm
+*.gcm
+*.iso
+*.wbfs
+*.dlf
+*.bin
+*.bit
+*.hex
+*.ihx
+*.dll
+*.sys
+*.inf
+*.cat
+*.exe
+*.7z
+*.zip
+*.rar
+NDEV-*/
+ND-*/
+RVL_*/
+Milestone_*/
+firmware/
+
+__pycache__/
+*.pyc
