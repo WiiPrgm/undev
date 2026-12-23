@@ -325,8 +325,8 @@ class MainWindow(QMainWindow):
         if self.state.ready:
             serial = next((r.get("serial") for r in st.values() if r.get("serial")), None)
             di = st["DI TO USB"].get("fpga_ver"); ex = st["Mr. EXI"].get("fpga_ver")
-            info = "S/N %s · DI FPGA v%s · EXI FPGA v%s" % (serial or "?", di if di is not None else "?",
-                                                           ex if ex is not None else "?")
+            info = "S/N %s · hardware rev %s · EXI FPGA v%s" % (serial or "?", di if di is not None else "?",
+                                                                ex if ex is not None else "?")
             if not st.get("EXI TO USB", {}).get("running"):
                 info += "\nEXI TO USB not running (debug output only)"
             else:

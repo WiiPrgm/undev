@@ -72,7 +72,8 @@ class NdevPage(Page):
                 rows.append((k, ROLE[k], "not connected", "–", "–")); tones.append(None)
                 continue
             prog = "running" if r.get("running") else "not loaded"
-            fpga = "–" if k == "EXI TO USB" else ("v%s" % r.get("fpga_ver") if r.get("fpga") else
+            ver = ("HW rev %s" if k == "DI TO USB" else "v%s") % r.get("fpga_ver")
+            fpga = "–" if k == "EXI TO USB" else (ver if r.get("fpga") else
                                                   ("not loaded" if r.get("running") else "–"))
             ok = r.get("running") and (k == "EXI TO USB" or r.get("fpga"))
             t.set("Ready" if ok else ("Program running" if r.get("running") else "No program"),
@@ -83,7 +84,9 @@ class NdevPage(Page):
         fill(self.table, rows, tones, tone_cols=(2, 3))
         for tile, k in ((self.t_di, "DI TO USB"), (self.t_exi, "Mr. EXI")):
             r = st.get(k, {})
-            if r.get("fpga"):
+            if r.get("fpga") and k == "DI TO USB":
+                tile.set("HW rev %s" % r.get("fpga_ver"), "hardware revision · loaded", "ok")
+            elif r.get("fpga"):
                 tile.set("v%s" % r.get("fpga_ver"), "configured (DONE)", "ok")
             elif r.get("running"):
                 tile.set("Not loaded", "via %s" % k, "warn")

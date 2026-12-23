@@ -86,7 +86,7 @@ AI_FIFO_CTL = 0x12        # bit0 enable(active low), bit2 reset pulse
 AI_FIFO_COUNT = 0x14      # x8 bytes
 DI_USB_MODE = 0x16        # 0x0F high-speed / 0x01 full-speed
 DI_WDATA_LEN = 0x18       # console->drive data length in 32-byte units
-DI_FPGA_VER = 0x1E
+DI_FPGA_VER = 0x1E        # what ODEM logs as "Hardware Revision"
 DI_WDATA_MEM = 0x10000000 # FPGA buffer holding data the console wrote
 
 # EXI ("Mr. EXI") FPGA registers
@@ -157,7 +157,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.4"
+UNDEV_VERSION = "2026-12-23.5"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1645,8 +1645,12 @@ class DriveEmulator:
             d.control_ex(0, 0x08)       # cover open
         else:
             d.control_ex(0x08, 0)       # cover closed
-        self.out("DI bridge ready, FPGA version %d, image %d bytes" % (
-            d.fpga_version, self.img.size))
+        try:
+            sn = d.serial_number()
+        except Exception:
+            sn = None
+        self.out("DI bridge ready: hardware revision %d, S/N %s, image %d bytes" % (
+            d.fpga_version, "%08X" % sn if sn is not None else "?", self.img.size))
 
     def on_di_reset(self):
         self.log("DI reset from console")
@@ -2010,8 +2014,10 @@ def cmd_info(args, fw):
                 line += "  S/N=%s" % ("%08X" % sn if sn is not None else "?")
                 if dev.pid == PID_DI or dev.exi_type == 2:
                     if dev.fpga_configured():
-                        reg = DI_FPGA_VER if dev.pid == PID_DI else EXI_FPGA_VER
-                        line += "  FPGA ver %d" % dev.reg_read1(reg)
+                        if dev.pid == PID_DI:
+                            line += "  hardware revision %d" % dev.reg_read1(DI_FPGA_VER)
+                        else:
+                            line += "  EXI FPGA ver %d" % dev.reg_read1(EXI_FPGA_VER)
                     else:
                         line += "  FPGA not configured"
             finally:

@@ -20,7 +20,7 @@ sidebar does the same later.
 
 | Page | What it does |
 | --- | --- |
-| NDEV | The three USB chips, both FPGAs, serial number; Boot, Reload FPGAs, Reset console |
+| NDEV | The three USB chips, both FPGAs, serial number, hardware revision; Boot, Reload FPGAs, Reset console |
 | Game library | Every .rpf, .rvm, .dlf and Wii .iso/.wbfs in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
 | Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads and the file being read |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
