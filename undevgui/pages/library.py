@@ -5,12 +5,13 @@ from PySide6.QtWidgets import (QHBoxLayout, QGridLayout, QLineEdit, QFileDialog,
                                QAbstractItemView, QHeaderView)
 from .base import Page
 from ..widgets import Card, banner, button, muted, section, table, kv_grid, set_banner, human
-from ..theme import DANGER, MUTED
+from ..theme import DANGER, MUTED, WARN
 from undevlib import library
 
 COLS = ["Title", "Game ID", "Type", "Signed", "Size", "Served", "File"]
 TITLE, FILE = 0, 6
-SHORT = {".rpf": ".rpf", ".dlf": ".dlf", ".rvm": ".rvm", "folder": "folder"}
+SHORT = {".rpf": ".rpf", ".dlf": ".dlf", ".rvm": ".rvm", ".iso": ".iso", ".wbfs": ".wbfs", "folder": "folder"}
+TONES = {"bad": DANGER, "warn": WARN, "muted": MUTED}
 
 
 def short_name(g):
@@ -112,7 +113,7 @@ class LibraryPage(Page):
         if g["kind"] == "folder":
             signed = "not built"
         size = info.get("bytes") if g["kind"] in (".dlf", "folder") else g["bytes"]
-        tone = "bad" if info.get("signed") == "retail" else ("muted" if g["kind"] == "folder" else None)
+        tone = "warn" if info.get("retail") else ("muted" if g["kind"] == "folder" else None)
         title = info.get("title") or ("(not a Wii disc)" if not info.get("wii") and g["kind"] != "folder" else "")
         return [title, info.get("game_id") or "", SHORT[g["kind"]], signed, human(size),
                 library.ago(served), short_name(g)], tone
@@ -131,7 +132,7 @@ class LibraryPage(Page):
                 it.setData(Qt.UserRole, g["path"])
                 it.setToolTip(g["rel"])
                 if tone:
-                    it.setForeground(QColor(DANGER if tone == "bad" else MUTED))
+                    it.setForeground(QColor(TONES[tone]))
                 self.table.setItem(r, c, it)
             self.rows[g["path"]] = r
         self.table.setSortingEnabled(True)               # re-sorts: find rows by path again
@@ -157,8 +158,7 @@ class LibraryPage(Page):
                     for c, v in enumerate(vals):
                         cell = self.table.item(r, c)
                         cell.setText(v)
-                        cell.setForeground(QColor(DANGER if tone == "bad" else MUTED) if tone else
-                                           self.table.palette().text().color())
+                        cell.setForeground(QColor(TONES[tone]) if tone else self.table.palette().text().color())
                 if self.current and self.current["path"] == path:
                     self.show_details()
                 break
@@ -172,8 +172,8 @@ class LibraryPage(Page):
         if self.state.library_note:
             set_banner(self.banner, self.state.library_note, warn=True)
         elif not n and not scanning:
-            set_banner(self.banner, "No games found in %s or its subfolders. Put .rpf, .rvm or unpacked game folders "
-                                    "(with a .dlf) there, or click Change folder…" % folder)
+            set_banner(self.banner, "No games found in %s or its subfolders. Put .rpf, .rvm, .iso or .wbfs discs or "
+                                    "unpacked game folders there, or click Change folder…" % folder)
         else:
             set_banner(self.banner, "")
 
@@ -192,6 +192,11 @@ class LibraryPage(Page):
         for b in (self.b_serve, self.b_unpack, self.b_build, self.b_show):
             b.setEnabled(g is not None)
         self.serve_btn.setEnabled(g is not None and g["kind"] != "folder")
+        retail = bool(g and (self.state.library_info.get(g["path"]) or {}).get("retail"))
+        for b in (self.serve_btn, self.b_serve):
+            b.setText("Convert…" if retail else "Serve")
+            b.setToolTip("Rebuild this retail disc as a dev disc the NDEV can boot" if retail else
+                         "Load the selected game in the disc drive")
         if not g:
             self.d_title.setText("No game selected")
             self.d_set([("", "Pick a game to see its details. Double-click to serve it.")])
@@ -226,6 +231,8 @@ class LibraryPage(Page):
         g = self.current
         if not g or g["kind"] == "folder":
             return
+        if (self.state.library_info.get(g["path"]) or {}).get("retail"):
+            return self.win.convert_retail(g["path"])
         if self.state.serving:
             self.win.alert("Game library", "The disc drive is already serving a game. Stop it first.")
             return
@@ -244,6 +251,8 @@ class LibraryPage(Page):
         g = self.current
         if not g:
             return
+        if (self.state.library_info.get(g["path"]) or {}).get("retail"):
+            return self.win.convert_retail(g["path"])
         make = self.win.pages[self.win.page_labels.index("Make DLF / RPF")]
         if g["kind"] == "folder":
             b = make.build

@@ -91,6 +91,25 @@ class GameSource:
     dol: bytes = None                 # main.dol
     system_area: bytes = None         # disc 0x40000..0x840000 (rvl.bin or from an .rpf/.rcf)
     origin: str = ""
+    entries: list = None              # instead of scanning dvdroot: [(parts, is_dir, size, Extent)]
+
+
+class Extent:
+    """A file's bytes inside something else (a retail disc's partition), so a disc can be
+    built without extracting the files first. read(offset, n) -> bytes."""
+
+    def __init__(self, read, offset, size, name):
+        self.read, self.offset, self.size, self.name = read, offset, size, name
+
+    def __str__(self):
+        return self.name
+
+    def chunks(self, step=1 << 20):
+        pos = 0
+        while pos < self.size:
+            n = min(step, self.size - pos)
+            yield self.read(self.offset + pos, n)
+            pos += n
 
 
 def find_sys_dir(folder):
@@ -279,7 +298,7 @@ def make_layout(src, st):
     dsize = dol_size(src.dol)
     dol = src.dol[:dsize].ljust(dsize, b"\0")
     fst_off = _up(dol_off + dsize, FST_ALIGN)
-    entries = scan_dvdroot(src.dvdroot)
+    entries = src.entries if src.entries is not None else scan_dvdroot(src.dvdroot)
     files = [(i, e) for i, e in enumerate(entries) if not e[1]]
     fst_len = _up(len(build_fst(entries, {})), 4)
     sys_end = fst_off + fst_len
@@ -330,6 +349,15 @@ def make_layout(src, st):
 
 # =========================================================================== writers
 def _copy(path, out, progress, done, total, cancel):
+    if isinstance(path, Extent):
+        for b in path.chunks():
+            if cancel and cancel():
+                raise BuildError("cancelled")
+            out.write(b)
+            done += len(b)
+            if progress:
+                progress(done, total)
+        return done
     with open(path, "rb") as f:
         while True:
             if cancel and cancel():
@@ -374,6 +402,8 @@ def write_rpf(layout, path, progress=None, cancel=None):
 def write_dlf(layout, dlf_path, absolute=False):
     """Write <name>.dlf plus <name>.rcf and <name>.dsf next to it. The .dlf points at the
     game's files where they are (relative paths unless absolute=True)."""
+    if any(isinstance(p, Extent) for _o, _s, p in layout.files):
+        raise BuildError("a .dlf points at files on disk: extract the game first")
     stem = os.path.splitext(dlf_path)[0]
     rcf, dsf = stem + ".rcf", stem + ".dsf"
     with open(rcf, "wb") as f:
@@ -625,7 +655,8 @@ def image_info(path):
         return info
     info["kind"] = type(img).__name__.replace("Image", "")
     ext = os.path.splitext(path)[1].lower()
-    info["type"] = {"RpfImage": "Packed dev disc (.rpf)", "DlfImage": "Disc layout (.dlf)"}.get(
+    info["type"] = {"RpfImage": "Packed dev disc (.rpf)", "DlfImage": "Disc layout (.dlf)",
+                    "WbfsImage": "WBFS image (.wbfs)"}.get(
         type(img).__name__, "Master image (%s)" % ext if ext in (".rvm", ".gcm") else "Disc image (%s)" % ext)
     h = img.read(0, 0x80)[0]
     info["game_id"] = h[0:6].decode("latin-1", "replace").strip("\0")
@@ -640,9 +671,11 @@ def image_info(path):
         sa = system_area_info(img.read(SYS_BASE, SYS_SIZE)[0])
         info.update({k: sa.get(k) for k in ("signed", "ios", "title_id", "ticket_issuer")})
         notes = []
-        if sa.get("signed") == "retail":
-            notes.append("Retail-signed: the NDEV almost certainly can't decrypt it. undev doesn't "
-                         "re-sign; convert it to debug first (e.g. rvthtool --recrypt=debug).")
+        info["retail"] = sa.get("signed") == "retail"
+        if info["retail"]:
+            notes.append("Retail-signed: the NDEV can't boot it as it is. undev can rebuild it as a dev "
+                         "disc on your SDK's dev-signed system area, without re-signing anything "
+                         "(Convert…, or 'undev.py convert').")
         elif sa.get("signed") == "debug (dev)":
             notes.append("Dev-signed: serves as-is, no re-signing needed.")
         if ext == ".rvm":

@@ -28,8 +28,15 @@ class SettingsPage(Page):
         gh = QHBoxLayout(); gh.addWidget(self.games, 1)
         gh.addWidget(button("Use undev's folder", fn=lambda: self.win.set_games_folder("")))
         f.addRow("Games folder", gh)
-        f.addRow("", muted("The game library looks through this folder and its subfolders for .rpf, .rvm and "
-                           ".dlf discs (unpacked games keep their .dlf next to sys/ and files/)."))
+        f.addRow("", muted("The game library looks through this folder and its subfolders for .rpf, .rvm, .dlf, "
+                           ".iso and .wbfs discs (unpacked games keep their .dlf next to sys/ and files/)."))
+        self.key = PathRow("Automatic: next to the disc, the games folder, undev's folder", mode="open",
+                           filt="Key files (keys.bin otp.bin *key*.bin);;All files (*)",
+                           on_change=lambda v: self._set("retail/key_file", v))
+        self.key.set(win.setting("retail/key_file", ""))
+        f.addRow("Wii common key", self.key)
+        f.addRow("", muted("Only needed to convert retail discs, and never included with undev: keys.bin from a "
+                           "BootMii NAND backup, otp.bin, or a 16-byte common-key.bin."))
         c.lay.addLayout(f)
         self.lay.addWidget(c)
 

@@ -21,8 +21,8 @@ sidebar does the same later.
 | Page | What it does |
 | --- | --- |
 | NDEV | The three USB chips, both FPGAs, serial number; Boot, Reload FPGAs, Reset console |
-| Game library | Every .rpf, .rvm and .dlf in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built |
-| Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm); live reads and the file being read |
+| Game library | Every .rpf, .rvm, .dlf and Wii .iso/.wbfs in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
+| Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads and the file being read |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
@@ -44,6 +44,9 @@ administrator rights), `--no-mockups`.
   out of its driver files and checks it against known checksums. **No Nintendo files
   are part of undev**; keep them out of the repository.
 - Optional: the Revolution SDK, for its `rvl.bin` when building discs (see below).
+- Only for converting retail discs: the Wii common key from your own files (see Retail
+  discs). AES comes from the `cryptography` package if it's installed, otherwise from the
+  OpenSSL library Python already ships with, so nothing extra is needed.
 
 ## Folder layout
 
@@ -83,12 +86,13 @@ undev\
 
 ```
 python undev.py init                        boot the NDEV
-python undev.py serve game.rpf --reset      emulate the disc drive (.rpf .dlf .rvm .gcm .iso)
+python undev.py serve game.rpf --reset      emulate the disc drive (.rpf .dlf .rvm .gcm .iso .wbfs)
 python undev.py list | info | reset
 python undev.py inspect game.rpf --verify
 python undev.py build FOLDER out.rpf        make a disc from sys/ + files/ (or out.dlf)
 python undev.py unpack game.rpf FOLDER      editable game folder, plus a .dlf that serves it
 python undev.py pack game.dlf out.rpf       one file from a .dlf set
+python undev.py convert game.iso [--dlf]    retail disc (.iso, .wbfs) -> dev .rpf, or a folder + .dlf
 python undev.py ndev-info                   what undev reads from the NDEV folder and SDK
 python undev.py console                     the console's debug output (OSReport)
 python undev.py games                       the discs in the games folder and its subfolders
@@ -133,9 +137,31 @@ tools copy it unchanged into every disc; only the disc header and the partition'
 contents change, and with hashing off nothing covers those. The IOS a game runs under
 comes from that TMD (SDK 3.2's names IOS 53). `.rvm` files from `makemaster` are
 already dev-signed (and encrypted) for development hardware, so they're served as they
-are. undev shows a disc's signing on the Disc drive page; a **retail-signed** image
-almost certainly has to be converted to debug first (for example with rvthtool), which
-undev doesn't do. Password-protected `.rvm` files (`makemaster -p`) aren't supported.
+are. undev shows a disc's signing in the library and on the Disc drive page.
+Password-protected `.rvm` files (`makemaster -p`) aren't supported.
+
+### Retail discs
+
+A retail disc (.iso, or .wbfs from a USB loader, split .wbf1… parts included) is signed
+for retail consoles and encrypted with Nintendo's retail common key, so the NDEV can't
+boot it. When you serve one, undev offers to **rebuild it as a dev disc** instead: it
+decrypts the game partition, takes out the game's files and lays them on the dev-signed
+system area from your SDK, exactly like building any game folder. Nothing is re-signed,
+and the original image isn't changed. Choose:
+
+- **.rpf**: one file, written straight from the image (nothing extracted), or
+- **folder + .dlf**: the game's `sys/` and `files/` to change or add to, plus a .dlf.
+
+undev picks the SDK whose `rvl.bin` boots the same IOS as the game, else the newest, and
+says when they differ (most games still run). Dual-layer games get a dual-layer layout.
+
+The common key isn't part of undev. It's read from your own **keys.bin** (BootMii NAND
+backup), **otp.bin**, or a 16-byte **common-key.bin**, found next to the disc, in the
+games folder or undev's folder, or set in Settings / `--key`. A key is only used if it
+actually decrypts the disc. Without one, Dolphin can extract the disc instead (Properties,
+Filesystem, Extract Entire Disc) into the games folder; the library then lists it as a
+game folder ready to build. Other formats (.rvz, .wia, .ciso): convert them to .iso in
+Dolphin first.
 
 ## Debug output (experimental)
 
@@ -177,6 +203,8 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
 
 `python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge.
 `python3 test_discbuild.py` builds, packs, unpacks and reads discs made from synthetic
-data. Neither needs the NDEV or any Nintendo files. `python3 test_exi_console.py` runs
+data. `python3 test_retail.py` turns that game into a fake retail disc (made-up key,
+encrypted partition, as an .iso and a split .wbfs) and checks that converting it gives the
+same .rpf byte for byte. None of these need the NDEV or any Nintendo files. `python3 test_exi_console.py` runs
 EXI TO USB's patched UART code in a small 8051 emulator and reads it back the way undev
 does on hardware; it needs your NDEV folder (for the original program).

@@ -1,7 +1,8 @@
 """The game library: every disc undev can serve under one folder.
 
-Lists .rpf (packed), .dlf (disc layout, usually inside an unpacked game folder) and
-.rvm (RVT-R master) files, looking through subfolders. Folders that can't hold games
+Lists .rpf (packed), .dlf (disc layout, usually inside an unpacked game folder), .rvm
+(RVT-R master) and Wii .iso / .wbfs images (usually retail discs, which undev offers to
+convert), looking through subfolders. Folders that can't hold games
 (Nintendo's NDEV package and SDK, undev's own code, version control) are skipped, and
 so are the sys/, files/ and disc/ folders inside an unpacked game, which can hold
 thousands of the game's own files. An extracted game folder without a .dlf yet is
@@ -9,7 +10,7 @@ listed too, so it can be built.
 """
 import os, time
 
-EXTS = (".rpf", ".dlf", ".rvm")
+EXTS = (".rpf", ".dlf", ".rvm", ".iso", ".wbfs")
 SKIP_NAMES = {".git", ".svn", "__pycache__", "node_modules", "undevlib", "undevgui", "screenshots",
               "$recycle.bin", "system volume information"}
 SKIP_PREFIXES = ("ndev-", "nd-drivers", "nd-installer", "rvl_sdk", "revolution_sdk")
@@ -17,7 +18,20 @@ GAME_PARTS = {"sys", "files", "disc"}
 MAX_DEPTH = 6
 MAX_DIRS = 5000
 KIND = {".rpf": "Packed disc (.rpf)", ".dlf": "Disc layout (.dlf)", ".rvm": "RVT-R master (.rvm)",
-        "folder": "Game folder (not built)"}
+        ".iso": "Disc image (.iso)", ".wbfs": "WBFS image (.wbfs)", "folder": "Game folder (not built)"}
+
+
+def is_wii_image(path):
+    """.iso/.wbfs: only list Wii discs (not GameCube games or a PC's install ISO)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(0x20)
+            if head[:4] == b"WBFS":
+                f.seek(1 << head[8] if 9 <= head[8] <= 16 else 0x200)
+                head = f.read(0x20)
+    except OSError:
+        return False
+    return len(head) == 0x20 and head[0x18:0x1C] == b"\x5d\x1c\x9e\xa3"
 
 
 def _is_game_folder(names):
@@ -52,6 +66,8 @@ def scan(folder, max_depth=MAX_DEPTH, max_dirs=MAX_DIRS):
                 continue
             ext = os.path.splitext(e.name)[1].lower()
             if ext in EXTS:
+                if ext in (".iso", ".wbfs") and not is_wii_image(e.path):
+                    continue
                 has_dlf |= ext == ".dlf"
                 st = e.stat()
                 out.append({"path": e.path, "kind": ext, "rel": os.path.relpath(e.path, folder),

@@ -25,6 +25,7 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
   python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
   python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
+  python undev.py convert game.iso [--dlf]       retail disc (.iso, .wbfs) -> dev .rpf (or folder + .dlf)
   python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
   python undev.py console [--serial COM3]        the console's debug output (OSReport)
   python undev.py games                          the discs in the games folder (and subfolders)
@@ -156,9 +157,9 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.3"
+UNDEV_VERSION = "2026-12-23.4"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso")
+GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
 
 def find_game(name, games_dir=None):
@@ -1596,6 +1597,9 @@ def open_image(path, header=None, disc_size=None):
     if ext == ".dlf" or head[:1] in (b"v", b"V") and head[1:4].replace(b".", b"").isdigit():
         from undevlib.discbuild import DlfImage
         return DlfImage(path)
+    if ext == ".wbfs" or head == b"WBFS":
+        from undevlib.retail import WbfsImage
+        return WbfsImage(path)
     if header is None:
         header = 0x8000 if ext in (".rvm", ".gcm") else 0
     return DiscImage(path, header=header, disc_size=disc_size)
@@ -2047,6 +2051,11 @@ def cmd_inspect(args, fw):
 
 
 def cmd_serve(args, fw):
+    from undevlib.discbuild import image_info
+    if image_info(args.image).get("retail"):
+        sys.exit("%s is retail-signed: the NDEV can't boot it as it is.\n"
+                 "Rebuild it as a dev disc first (nothing is re-signed):\n  python undev.py convert \"%s\""
+                 % (os.path.basename(args.image), args.image))
     di = pick(PID_DI, args.serial)
     if di is None:
         sys.exit("no initialised DI device found (run 'init' first)")
@@ -2097,6 +2106,29 @@ def default_system_area():
     return None, None
 
 
+def sdk_system_areas(dirs=None):
+    """[(rvl.bin path, SDK name, IOS)] for every SDK undev can find, newest first."""
+    from undevlib import ndevinfo
+    out = []
+    for root in ndevinfo.find_sdks(dirs or search_dirs()):
+        p = os.path.join(root, "X86", "bin", "rvl.bin")
+        if os.path.exists(p):
+            name = os.path.basename(os.path.dirname(root)) if os.path.basename(root) == "RVL_SDK" else os.path.basename(root)
+            try:
+                ios = ndevinfo.system_area_info(open(p, "rb").read()).get("ios")
+            except OSError:
+                ios = None
+            out.append((p, name, ios))
+    return out
+
+
+def retail_key_dirs(image=None, games=None):
+    """Where undev looks for the Wii common key: next to the disc, the games folder, undev's
+    folder and the one above (where the NDEV folder usually is)."""
+    dirs = [os.path.dirname(os.path.abspath(image))] if image else []
+    return dirs + [games or SCRIPT_DIR, SCRIPT_DIR, os.path.dirname(SCRIPT_DIR)]
+
+
 def _progress_printer(label):
     last = [0]
 
@@ -2143,6 +2175,56 @@ def cmd_build(args, fw):
     else:
         n = db.write_rpf(lay, args.output, progress=_progress_printer("writing"))
         print("\nwrote %s (%d bytes)" % (args.output, n))
+
+
+def cmd_convert(args, fw):
+    from undevlib import aes, retail, discbuild as db
+    from undevlib.ndevinfo import system_area_info
+    try:
+        disc = retail.RetailDisc(args.image)
+    except (OSError, retail.RetailError) as e:
+        sys.exit("can't read %s: %s" % (args.image, e))
+    print("%s  %r  %s-signed, made for IOS %d" % (disc.game_id, disc.title, disc.signed, disc.ios))
+    if not disc.retail:
+        print("note: this disc isn't retail-signed (it may serve as it is); converting it anyway")
+    if args.system_area:
+        sa_path, sa_label = args.system_area, args.system_area
+    else:
+        found = retail.pick_system_area(disc.ios, sdk_system_areas())
+        if not found:
+            sys.exit("no Revolution SDK found next to undev, so there's no dev system area (rvl.bin) to put the "
+                     "game on.\nUse --system-area with an SDK's X86/bin/rvl.bin or an existing dev .rpf.")
+        sa_path, sa_label = found[0], found[1]
+    try:
+        sa = db.system_area_from(sa_path)
+    except (OSError, db.BuildError) as e:
+        sys.exit("system area: %s" % e)
+    sa_ios = system_area_info(sa).get("ios")
+    print("system area: %s (dev-signed, boots IOS %s)" % (sa_label, sa_ios))
+    if sa_ios != disc.ios:
+        print("note: the game was made for IOS %d. Most games still run on IOS %s; if this one doesn't, an SDK "
+              "whose rvl.bin boots IOS %d would match (--system-area)." % (disc.ios, sa_ios, disc.ios))
+    try:
+        key = disc.unlock(retail.key_files(retail_key_dirs(args.image, args.games), args.key))
+        if key:
+            print("key: %s" % key)
+        rpf_out, folder_out = retail.default_outputs(args.image)
+        if args.dlf:
+            out = args.output or folder_out
+            lay, dlf = retail.to_folder(disc, out, sa, progress=_progress_printer("extracting"))
+            print("\n" + lay.summary())
+            print("game folder: %s\nserve it with: python undev.py serve \"%s\"" % (out, dlf))
+        else:
+            out = args.output or rpf_out
+            if os.path.abspath(out) == os.path.abspath(args.image):
+                sys.exit("the output would replace the disc image itself")
+            lay = retail.to_rpf(disc, out, sa, progress=_progress_printer("writing"))
+            print("\n" + lay.summary())
+            print("wrote %s\nserve it with: python undev.py serve \"%s\"" % (out, out))
+        for w in lay.warnings:
+            print("note: " + w)
+    except (db.BuildError, retail.RetailError, aes.AesUnavailable) as e:
+        sys.exit("\nconvert failed: %s" % e)
 
 
 def cmd_unpack(args, fw):
@@ -2298,7 +2380,7 @@ def cmd_games(args, fw):
     if note:
         print("note: " + note)
     if not games:
-        print("no .rpf, .dlf or .rvm discs here or in its subfolders")
+        print("no .rpf, .dlf, .rvm, .iso or .wbfs discs here or in its subfolders")
     for g in games:
         d = library.details(g)
         print("  %-6s  %-6s  %-34s  %s" % (g["kind"].lstrip(".") if g["kind"] != "folder" else "folder",
@@ -2410,6 +2492,15 @@ def main():
     up = sub.add_parser("unpack", help="unpack an .rpf (or .dlf) into an editable game folder")
     up.add_argument("image")
     up.add_argument("out_dir")
+    cv = sub.add_parser("convert", help="rebuild a retail disc (.iso, .wbfs) as a dev disc on the SDK's system "
+                                        "area (no re-signing): an .rpf, or a game folder with a .dlf")
+    cv.add_argument("image")
+    cv.add_argument("output", nargs="?", help="the .rpf to write (default: next to the image); with --dlf, the folder")
+    cv.add_argument("--dlf", action="store_true", help="extract the game into a folder and write a .dlf for it")
+    cv.add_argument("--key", metavar="FILE", help="the Wii common key: keys.bin (BootMii), otp.bin or common-key.bin "
+                                                  "(default: looked for next to the disc, in the games folder and undev's folder)")
+    cv.add_argument("--system-area", metavar="FILE",
+                    help="SDK rvl.bin to use (default: the SDK whose IOS matches the game's, else the newest)")
     pk = sub.add_parser("pack", help="pack a .dlf (with its .rcf, .dsf and files) into one .rpf")
     pk.add_argument("dlf")
     pk.add_argument("output")
@@ -2453,7 +2544,8 @@ def main():
     else:
         {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
          "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
-         "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console, "games": cmd_games}[args.cmd](args, fw)
+         "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console, "games": cmd_games,
+         "convert": cmd_convert}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

@@ -200,6 +200,17 @@ class MainWindow(QMainWindow):
         d[os.path.normcase(os.path.abspath(path))] = time.time()
         self.settings.setValue("library/last_served", json.dumps(d))
 
+    def retail_key_dirs(self, path=None):
+        """Where to look for the Wii common key (see undevlib.retail.key_files)."""
+        return list(dict.fromkeys(undev.retail_key_dirs(path, self.games_folder()) + self.search_dirs()))
+
+    def convert_retail(self, path):
+        """The retail disc prompt: rebuild `path` as a dev disc."""
+        if getattr(self, "busy_job", False):
+            return self.alert("Retail disc", "Another long operation is running.")
+        from .convert import ConvertDialog
+        ConvertDialog(self, path).exec()
+
     def serve_game(self, path):
         """Pick `path` on the Disc drive page and serve it if the NDEV is ready."""
         drive = self.pages[self.page_labels.index("Disc drive")]

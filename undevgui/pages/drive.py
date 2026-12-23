@@ -7,7 +7,7 @@ from ..jobs import background
 from .. import controller
 import undev
 
-FILTER = "Disc images (*.rpf *.dlf *.rvm *.gcm *.iso);;All files (*)"
+FILTER = "Disc images (*.rpf *.dlf *.rvm *.gcm *.iso *.wbfs);;All files (*)"
 
 
 class DrivePage(Page):
@@ -172,6 +172,9 @@ class DrivePage(Page):
         p = self.path()
         if not p or self.state.serving:
             return
+        from undevlib.discbuild import image_info
+        if image_info(p).get("retail"):
+            return self.win.convert_retail(p)
         if not self.state.ready:
             self.win.alert("Disc drive", "The NDEV isn't booted yet. Boot it first (sidebar → Connect).")
             return
@@ -227,7 +230,9 @@ class DrivePage(Page):
 
     def refresh(self):
         serving = self.state.serving is not None
-        self.serve_btn.setEnabled(not serving and bool(self.path()) and self.state.ready and
+        retail = bool((self.info or {}).get("retail")) and (self.info or {}).get("path") == self.path()
+        self.serve_btn.setText("Convert…" if retail else "Serve")
+        self.serve_btn.setEnabled(not serving and bool(self.path()) and (self.state.ready or retail) and
                                   not (self.info or {}).get("error"))
         self.stop_btn.setEnabled(serving)
         for wdg in (self.combo, self.browse_btn, self.rescan_btn):
@@ -238,7 +243,10 @@ class DrivePage(Page):
                        os.path.basename(getattr(self, "serving_path", "")))
         else:
             self.t_state.set("Idle", "no disc loaded", "muted")
-            if not self.state.ready:
+            if retail:
+                set_banner(self.banner, "This disc is retail-signed, so the NDEV can't boot it as it is. Click "
+                                        "Convert… to rebuild it as a dev disc (nothing is re-signed).", warn=True)
+            elif not self.state.ready:
                 set_banner(self.banner, "Boot the NDEV first (sidebar → Connect); then choose an image and click Serve.",
                            warn=self.state.phase in ("none", "failed"))
             elif not self.banner.text().startswith("Stopped"):

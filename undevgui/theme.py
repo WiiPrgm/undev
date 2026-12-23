@@ -5,6 +5,9 @@ TEXT, MUTED, ACCENT, OK, WARN, DANGER = "#E6E9EE", "#AEB6C2", "#5B9DFF", "#7FD6A
 QSS = f"""
 * {{ font-family: Inter, "Segoe UI", "SF Pro Text", Ubuntu, sans-serif; font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#Content {{ background: {BG}; }}
+QDialog {{ background: {PANEL}; }}
+QFrame#WarnBox {{ background: #2E2418; border: 1px solid #5C4A22; border-radius: 8px; }}
+QFrame#WarnBox QLabel {{ color: #F5DFAE; background: transparent; }}
 QWidget#Sidebar {{ background: {PANEL}; border-right: 1px solid {BORDER}; }}
 QLabel#AppTitle {{ font-size: 16px; font-weight: 700; }}
 QLabel#Version {{ margin: 0 8px; padding: 3px 8px; border-radius: 6px; background: #1E2A3D; color: {ACCENT}; font-weight: 700; font-size: 12px; }}
