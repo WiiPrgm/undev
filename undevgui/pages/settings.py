@@ -40,6 +40,10 @@ class SettingsPage(Page):
         h.addWidget(muted("DI FPGA bitstream")); h.addWidget(self.fpga); h.addStretch(1)
         n.lay.addLayout(h)
         n.lay.addWidget(muted("Nintendo shipped two DI FPGA designs. Both boot games; 2009 is what the newest driver loads."))
+        n.lay.addWidget(self._check("Patch EXI TO USB's program for debug output", "ndev/exi_patch", True,
+                                    "Makes EXI TO USB connect at startup and keep what its UART receives "
+                                    "(the console's OSReport text) for the Debug output page. In RAM only; "
+                                    "a power cycle undoes it. Takes effect the next time the NDEV boots."))
         self.lay.addWidget(n)
 
         d = Card(pad=20, spacing=12)

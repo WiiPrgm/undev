@@ -26,6 +26,7 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
   python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
   python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
+  python undev.py console [--serial COM3]        the console's debug output (OSReport)
   python undev.py setup [--remove]               Windows: WinUSB; Linux: udev rule
 
 Nintendo's NDEV folder (NDEV-20100303) goes next to undev.py (or in the folder above);
@@ -154,7 +155,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.1"
+UNDEV_VERSION = "2026-12-23.2"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso")
 
@@ -389,8 +390,9 @@ class FX2Device:
 
     FX2_CHUNK = 0x400   # Nintendo's driver used 0x800; smaller is gentler on host stacks
 
-    def load_fx2_firmware(self, image):
+    def load_fx2_firmware(self, image, extra=()):
         """Cypress 'anchor' load: hold 8051 in reset, write RAM, read it back, release.
+        extra: [(address, bytes)] written after the image, before the CPU starts.
         Raises RuntimeError if the read-back doesn't match (the CPU is left held)."""
         self.vout(REQ_FX2_ANCHOR, FX2_CPUCS, 0, b"\x01")
         for off in range(0, len(image), self.FX2_CHUNK):
@@ -405,6 +407,8 @@ class FX2Device:
                 bad = next((i for i in range(min(len(back), len(chunk))) if back[i] != chunk[i]),
                            min(len(back), len(chunk)))
                 raise RuntimeError("RAM read-back mismatch at %04X (got %d bytes)" % (off + bad, len(back)))
+        for addr, data in extra:
+            self.vout(REQ_FX2_ANCHOR, addr, 0, data)
         self.vout(REQ_FX2_ANCHOR, FX2_CPUCS, 0, b"\x00")
         # the FX2 now disconnects and re-enumerates with the new descriptors
 
@@ -1015,6 +1019,95 @@ def find_devices():
     return devs
 
 
+# EXI TO USB debug-output patch -------------------------------------------------
+# Nintendo's EXI TO USB program only connects to USB when port A bit 5 goes low (or the
+# host sets XRAM 0xE1FF), and its UART0 interrupt (115200 8N1, the console's serial
+# format) stores just the first 128 received bytes at 0xE000 and nothing ever reads them.
+# undev patches it in RAM before starting it (a power cycle undoes it):
+EXI1_MD5 = "30e678369b1cbca7dc283b2debe061b9"
+UART_RING, UART_INDEX = 0x3E00, 0x3F00     # 256-byte ring + write index (unused RAM)
+EXI1_PATCHES = [
+    (0x0150, "a285b3", "d30000",
+     "connect to USB at startup instead of waiting for port A bit 5 to go low"),
+    (0x0D33, "7480252d401ae52c2400f582e434e0f583e599f0052ce52cb48003752c00052d",
+     "852c8275833ee599f0052c903f00e52cf0800d" + "00" * 13,
+     "keep UART0 bytes in a 256-byte ring at 0x3E00, write index at 0x3F00"),
+]
+
+
+def patch_exi_to_usb(image):
+    """Return the patched EXI TO USB program, or None if it isn't the known one."""
+    if hashlib.md5(image).hexdigest() != EXI1_MD5:
+        return None
+    img = bytearray(image)
+    for off, old, new, _why in EXI1_PATCHES:
+        old, new = bytes.fromhex(old), bytes.fromhex(new)
+        if img[off:off + len(old)] != old or len(old) != len(new):
+            return None
+        img[off:off + len(new)] = new
+    return bytes(img)
+
+
+class UartReader:
+    """Reads the console's debug output (OSReport) from a patched EXI TO USB chip.
+
+    The console's EUART library writes OSReport text to EXI channel 0, device 1; the
+    EXI FPGA sends it out as 115200 8N1 serial. If EXI TO USB's UART0 receives that line,
+    the patched program keeps it in a 256-byte ring that this polls with vendor
+    request 0x0B (XRAM read, at most 64 bytes per request)."""
+
+    def __init__(self, dev):
+        self.dev = dev
+        self.last = None
+
+    def _read(self, addr, n):
+        return bytes(self.dev.ctrl_transfer(0xC0, REQ_MEM_READ, 0, addr, n, 1000))
+
+    def poll(self):
+        """New bytes since the last call (b"" if none)."""
+        idx = self._read(UART_INDEX, 1)[0]
+        if self.last is None:
+            self.last = 0                 # the index starts at 0 when the program starts
+        n = (idx - self.last) & 0xFF
+        out = bytearray()
+        pos = self.last
+        while n:
+            take = min(n, 64, 256 - pos)
+            out += self._read(UART_RING + pos, take)
+            pos = (pos + take) & 0xFF
+            n -= take
+        self.last = idx
+        return bytes(out)
+
+
+def peek_uart_buffers():
+    """[(chip, bytes)]: the first bytes each running chip's UART0 received since it started
+    (Nintendo's unpatched programs keep the first 128 at 0xE000; a patched EXI TO USB keeps
+    a ring at 0x3E00).  A diagnostic for finding which chip hears the console's serial line."""
+    out = []
+    for d in find_devices():
+        dev = FX2Device(d)
+        if not dev.firmware_running:
+            continue
+        kind = _kind(dev)
+        try:
+            data = b""
+            for a in range(0, 128, 64):
+                data += bytes(d.ctrl_transfer(0xC0, REQ_MEM_READ, 0, 0xE000 + a, 64, 1000))
+            out.append((kind + " 0xE000", data))
+            if kind == "EXI TO USB":
+                ring = b""
+                for a in range(0, 256, 64):
+                    ring += bytes(d.ctrl_transfer(0xC0, REQ_MEM_READ, 0, UART_RING + a, 64, 1000))
+                idx = bytes(d.ctrl_transfer(0xC0, REQ_MEM_READ, 0, UART_INDEX, 1, 1000))[0]
+                out.append((kind + " ring (index %d)" % idx, ring))
+        except Exception as e:
+            out.append((kind, ("error: %s" % e).encode()))
+        finally:
+            _release(d)
+    return out
+
+
 def keep_usb_ids(image, pid, bcd):
     """Patch the program's USB device descriptor to report `bcd` (the chip's
     pre-program bcdDevice).  Windows ties a manually assigned WinUSB driver to
@@ -1039,7 +1132,7 @@ def _kind(dev):
     return "Mr. EXI" if dev.exi_type == 2 else "EXI TO USB"
 
 
-def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
+def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None, exi_patch=True):
     """Download FX2 firmware where needed, wait for re-enumeration, then load FPGAs.
     Returns True if every connected function ended up ready.  log: callable(str) to
     receive the progress lines instead of printing them (the GUI uses this)."""
@@ -1063,6 +1156,7 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
 
     # 1. USB chip programs
     loaded = []
+    exi_patched = False
     for dev in devs:
         if dev.firmware_running:
             continue
@@ -1071,6 +1165,15 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
         else:
             image = fw.get("exi_fx2_type2" if dev.exi_type == 2 else "exi_fx2_type1")
         log("load   %-10s  USB chip program, %d bytes" % (_kind(dev), len(image)))
+        extra = ()
+        if dev.pid != PID_DI and dev.exi_type == 1 and exi_patch:
+            patched = patch_exi_to_usb(image)
+            if patched:
+                image, extra = patched, [(UART_INDEX, b"\x00")]
+                exi_patched = True
+                log("       patched: connects at startup and keeps the console's debug output for undev")
+            else:
+                log("       (unknown EXI TO USB program: not patched)")
         if os.name == "nt":
             image, n = keep_usb_ids(image, dev.pid, dev.bcd)
             if n:
@@ -1080,10 +1183,12 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
         except Exception:
             pass
         try:
-            dev.load_fx2_firmware(image)
+            dev.load_fx2_firmware(image, extra)
         except Exception as e:
             log("ERROR: %s: upload failed: %s" % (_kind(dev), e))
             log("       (the chip was left halted; power-cycle the NDEV before retrying)")
+            if _kind(dev) == "EXI TO USB":
+                continue                  # optional: carry on with the others
             return False
         log("       written and verified, starting it")
         loaded.append(_kind(dev))
@@ -1161,7 +1266,7 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
         if kind not in kinds:
             continue
         optional = kind == "EXI TO USB"
-        dev, seen = ready_dev(kind, 2.0 if optional else 8.0)
+        dev, seen = ready_dev(kind, 2.0 if optional and not exi_patched else 8.0)
         if dev is None:
             if not seen and kind not in loaded:
                 continue
@@ -1173,6 +1278,8 @@ def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
             continue
         present[kind] = "program running"
         if optional:
+            if exi_patched:
+                present[kind] += " (patched for debug output: 'undev.py console')"
             continue
         name = "DI FPGA" if kind == "DI TO USB" else "EXI FPGA"
         bit = fw.get("di_fpga" if kind == "DI TO USB" else "exi_fpga")
@@ -2051,6 +2158,132 @@ def cmd_pack(args, fw):
     print("\nwrote %s (%d bytes)" % (args.output, n))
 
 
+def open_exi_console():
+    """(UartReader, FX2Device) for a running EXI TO USB chip with undev's patch.
+    Raises RuntimeError with a plain explanation otherwise."""
+    for d in find_devices():
+        dev = FX2Device(d)
+        if _kind(dev) != "EXI TO USB":
+            continue
+        if not dev.firmware_running:
+            raise RuntimeError("EXI TO USB isn't running its program: boot the NDEV with 'init' "
+                               "(this version of undev patches it so it connects)")
+        dev.open()
+        code = bytes(d.ctrl_transfer(0xC0, REQ_MEM_READ, 0, EXI1_PATCHES[0][0], 3, 1000))
+        if code != bytes.fromhex(EXI1_PATCHES[0][2]):
+            dev.close()
+            raise RuntimeError("EXI TO USB runs Nintendo's unpatched program: power-cycle the NDEV "
+                               "and boot it with this version of undev")
+        return UartReader(d), dev
+    raise RuntimeError("EXI TO USB isn't connected (it's the third USB port; Windows: run 'init' "
+                       "so undev puts WinUSB back on it)")
+
+
+class ConsoleText:
+    """Turns the console's serial bytes into text lines ('\r' is its line end)."""
+
+    def __init__(self, encoding="utf-8"):
+        import codecs
+        self.dec = codecs.getincrementaldecoder(encoding)("replace")
+
+    def feed(self, data):
+        return self.dec.decode(data).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def open_serial_console(port):
+    try:
+        import serial
+    except ImportError:
+        raise RuntimeError("reading a serial port needs pyserial:  pip install pyserial")
+    return serial.Serial(port, 115200, bytesize=8, parity="N", stopbits=1, timeout=0.05)
+
+
+def list_serial_ports():
+    try:
+        from serial.tools import list_ports
+        return [(p.device, p.description) for p in list_ports.comports()]
+    except ImportError:
+        return []
+
+
+def dump_exi_registers(gap=1.0):
+    """{chip: (first, second)}: FPGA registers 0x00-0x3E of each running EXI bridge, read
+    twice `gap` seconds apart. A diagnostic: a register that changes while the console prints
+    could be where the EXI FPGA keeps its serial (EUART) data."""
+    out = {}
+    bridges = []
+    for d in find_devices():
+        dev = ExiBridge(d)
+        if dev.pid == PID_EXI and dev.firmware_running:
+            bridges.append((_kind(dev), d))
+    for kind, d in bridges:
+        dev = ExiBridge(d)
+        try:
+            FX2Device.open(dev)
+            first = dev.reg_read(0x00, 32)
+            time.sleep(gap)
+            second = dev.reg_read(0x00, 32)
+            out[kind] = (first, second)
+        except Exception as e:
+            out[kind] = ("error: %s" % e, None)
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+    return out
+
+
+def cmd_console(args, fw):
+    if args.regs:
+        regs = dump_exi_registers()
+        if not regs:
+            print("no EXI bridge is running its program (boot the NDEV first)")
+        for kind, (a, b) in regs.items():
+            print("%s:" % kind)
+            if b is None:
+                print("  " + a)
+                continue
+            for i in range(0, 32, 8):
+                print("  %02X: %s" % (i * 2, " ".join("%04X%s" % (a[k], "*" if a[k] != b[k] else " ")
+                                                     for k in range(i, i + 8))))
+        print("(* = changed between two reads a second apart; run this while the game prints)")
+        return
+    if args.peek:
+        bufs = peek_uart_buffers()
+        if not bufs:
+            print("no chip is running its program (boot the NDEV first)")
+        for name, data in bufs:
+            text = "".join(chr(b) if 32 <= b < 127 else ("|" if b == 13 else ".") for b in data)
+            print("%-28s %s" % (name, text))
+            print("%-28s %s" % ("", data[:48].hex(" ")))
+        print("(printable text in a buffer means that chip receives the console's serial output)")
+        return
+    out = ConsoleText(args.encoding)
+    try:
+        if args.serial:
+            src = open_serial_console(args.serial)
+            read = lambda: src.read(4096)
+            print("reading %s at 115200 8N1; Ctrl+C stops" % args.serial)
+        else:
+            reader, dev = open_exi_console()
+            read = reader.poll
+            print("reading the console's debug output through EXI TO USB; Ctrl+C stops")
+        while True:
+            data = read()
+            if data:
+                sys.stdout.write(out.feed(data))
+                sys.stdout.flush()
+            elif not args.serial:
+                time.sleep(0.004)
+    except KeyboardInterrupt:
+        print("\nstopped")
+    except RuntimeError as e:
+        sys.exit(str(e))
+    except _usb().core.USBError as e:
+        sys.exit("\nEXI TO USB stopped answering (%s)" % e)
+
+
 def cmd_ndev_info(args, fw):
     from undevlib import ndevinfo
     dirs = [args.drivers] if args.drivers else search_dirs()
@@ -2122,6 +2355,8 @@ def main():
     ini = sub.add_parser("init", help="load the USB chip programs and FPGAs")
     ini.add_argument("--force-fpga", action="store_true",
                      help="load the FPGAs even if their status reads 'configured'")
+    ini.add_argument("--no-exi-patch", action="store_true",
+                     help="load Nintendo's EXI TO USB program unchanged (no debug output)")
     ini.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("reset")
     e = sub.add_parser("extract")
@@ -2158,6 +2393,13 @@ def main():
     pk.add_argument("dlf")
     pk.add_argument("output")
     sub.add_parser("ndev-info", help="show what undev reads from the NDEV folder, SDK and NDEV software")
+    co = sub.add_parser("console", help="show the console's debug output (OSReport)")
+    co.add_argument("--serial", metavar="PORT", help="read a serial port (e.g. COM3) instead of EXI TO USB")
+    co.add_argument("--peek", action="store_true",
+                    help="show what each chip's UART has received (finds which chip hears the console)")
+    co.add_argument("--regs", action="store_true",
+                    help="dump the EXI bridges' FPGA registers twice and mark changes (diagnostic)")
+    co.add_argument("--encoding", default="utf-8", help="text encoding (e.g. shift_jis)")
     if len(sys.argv) == 1:
         return run_gui()
     args = ap.parse_args()
@@ -2176,7 +2418,7 @@ def main():
             return
         ok = False
         try:
-            ok = bring_up(fw, force_fpga=args.force_fpga)
+            ok = bring_up(fw, force_fpga=args.force_fpga, exi_patch=not args.no_exi_patch)
         except Exception:
             if not args.pause:
                 raise
@@ -2189,7 +2431,7 @@ def main():
     else:
         {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
          "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
-         "pack": cmd_pack, "ndev-info": cmd_ndev_info}[args.cmd](args, fw)
+         "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

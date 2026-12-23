@@ -22,13 +22,14 @@ sidebar does the same later.
 | --- | --- |
 | NDEV | The three USB chips, both FPGAs, serial number; Boot, Reload FPGAs, Reset console |
 | Disc drive | Pick a disc image (.rpf, .dlf, .rvm, .gcm, .iso, or an unpacked game folder), see its ID, title, signing and IOS, serve it; live reads and the file being read |
+| Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, DI FPGA bitstream, boot on start, reset after loading |
 | Log | Everything undev did |
 
-The sidebar also has **proposed** pages (game library, disc access monitor, debug
-output, network hub). They're mockups with sample data, so you can approve or reject
+The sidebar also has **proposed** pages (game library, disc access monitor, network
+hub). They're mockups with sample data, so you can approve or reject
 the ideas; `--no-mockups` or Settings hides them.
 
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
@@ -86,6 +87,7 @@ python undev.py build FOLDER out.rpf        make a disc from sys/ + files/ (or o
 python undev.py unpack game.rpf FOLDER      editable game folder, plus a .dlf that serves it
 python undev.py pack game.dlf out.rpf       one file from a .dlf set
 python undev.py ndev-info                   what undev reads from the NDEV folder and SDK
+python undev.py console                     the console's debug output (OSReport)
 ```
 
 `build` options: `--id`, `--title`, `--dual-layer`, `--inner`, `--absolute` (.dlf paths
@@ -131,8 +133,46 @@ are. undev shows a disc's signing on the Disc drive page; a **retail-signed** im
 almost certainly has to be converted to debug first (for example with rvthtool), which
 undev doesn't do. Password-protected `.rvm` files (`makemaster -p`) aren't supported.
 
+## Debug output (experimental)
+
+How a dev console prints, from Nintendo's SDK (`euart.a`, `uterm`):
+
+- `OSReport` → `vprintf` → `WriteUARTN` in the **EUART** library, which talks to
+  **EXI channel 0, device 1** (an EXI FPGA function): `0xB0000000` ← `0xF2`, `0xF3` at
+  init; `0x30000100` reads the 32-byte TX FIFO's fill level (top byte); when it's empty,
+  `0xB0000100` is followed by up to 32 one-byte transfers (`char << 24`). `\n` is sent as
+  `\r`.
+- Nintendo read it as a plain serial port: `uterm com X` opens the NDEV's serial-out COM
+  port at **115200 8N1**.
+- Nintendo's PC library has no USB path for it: EXI TO USB only offers mailbox, shared
+  memory, registers and flash (HIO2's docs say EXI0 was never made to work).
+
+EXI TO USB's program connects to USB only when its port A bit 5 goes low (or the host
+writes XRAM `0xE1FF`), which never happens on its own; that's why it stayed "not
+running". Like the other two chips it sets up UART0 at 115200 8N1 and keeps the first
+128 received bytes at `0xE000`, which nothing reads. undev patches it in RAM before
+starting it (`init --no-exi-patch` or Settings turns this off; a power cycle undoes it):
+
+- `0x0150`: `MOV C,PA5; CPL C` → `SETB C; NOP; NOP` (connect on the first pass of the
+  main loop, as if bit 5 had gone low);
+- `0x0D33`: the UART interrupt stores every byte in a 256-byte ring at `0x3E00` and
+  publishes its write index at `0x3F00`; undev polls both with vendor request `0x0B`.
+
+Whether the console's serial line actually reaches EXI TO USB's UART depends on the I/O
+board's wiring, which hasn't been checked yet. To find out on hardware:
+
+1. Boot the NDEV with undev (EXI TO USB should report "patched for debug output").
+2. Start a game, then open **Debug output** and click **Start** (`undev.py console`).
+3. Nothing? **Check chips** (`console --peek`) shows what each chip's UART received, and
+   `console --regs` dumps the EXI bridges' FPGA registers to spot one that changes while
+   the game prints.
+4. Either way, a USB-serial adapter on the NDEV's serial port works: pick its COM port on
+   the Debug output page (`console --serial COM3`; needs `pip install pyserial`).
+
 ## Tests
 
 `python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge.
 `python3 test_discbuild.py` builds, packs, unpacks and reads discs made from synthetic
-data. Neither needs the NDEV or any Nintendo files.
+data. Neither needs the NDEV or any Nintendo files. `python3 test_exi_console.py` runs
+EXI TO USB's patched UART code in a small 8051 emulator and reads it back the way undev
+does on hardware; it needs your NDEV folder (for the original program).

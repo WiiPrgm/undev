@@ -1,7 +1,7 @@
 """Proposed features, drawn with sample data so they can be approved or rejected."""
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter, QColor
-from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QWidget, QPlainTextEdit, QLineEdit, QFormLayout, QLabel
+from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QWidget, QLineEdit, QFormLayout, QLabel
 from .base import Page
 from ..widgets import Card, StatTile, button, section, table, fill, mock_banner, kv_grid
 
@@ -90,26 +90,6 @@ class MonitorMock(Page):
                  ("22:14:04.214", "0x0fe7a8000", "0x40000", "resources/music.wav", "0x0"),
                  ("22:14:04.230", "0x0fe7e8000", "0x40000", "resources/music.wav", "0x40000")])
         self.lay.addWidget(t, 1)
-
-
-class DebugMock(Page):
-    title = "Debug output"
-
-    def __init__(self, win):
-        super().__init__(win)
-        self.lay.addWidget(mock_banner("The game's OSReport/printf output over the EXI TO USB port, like the SDK's "
-                                       "terminal. Needs EXI TO USB's program to run first (still an open problem)."))
-        for b in _disabled(button("Clear"), button("Save…"), button("Connect", "Primary")):
-            self.header.addWidget(b)
-        out = QPlainTextEdit(); out.setObjectName("Log"); out.setReadOnly(True)
-        out.setPlainText("Revolution OS\nKernel built : Jul 30 2008 11:12:53\nConsole Type : NDEV 2.1\n"
-                         "Memory 88 MB\nArena : 0x8045a0e0 - 0x817fe8c0\n"
-                         "MEM2 Arena : 0x90000800 - 0x933e0000\nApp loader: done\n"
-                         "[game] loading resources/stage1.arc (1.8 MB)\n[game] frame time 16.6 ms\n")
-        self.lay.addWidget(out, 1)
-        h = QHBoxLayout(); e = QLineEdit(); e.setPlaceholderText("Send a line to the game (host I/O)"); e.setEnabled(False)
-        h.addWidget(e, 1); h.addWidget(_disabled(button("Send"))[0])
-        self.lay.addLayout(h)
 
 
 class NetworkMock(Page):

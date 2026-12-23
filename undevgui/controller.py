@@ -17,12 +17,15 @@ def present():
     return n, hidden
 
 
-def read_status(skip_di=False):
-    """{kind: {...}} for each NDEV USB chip undev can open."""
+def read_status(skip_di=False, skip_exi1=False):
+    """{kind: {...}} for each NDEV USB chip undev can open. skip_*: chips another thread
+    has open (serving, debug output); Windows allows one handle per device."""
     out = {}
     for d in undev.find_devices():
         dev = undev.FX2Device(d)
         kind = undev._kind(dev)
+        if skip_exi1 and kind == "EXI TO USB":
+            continue
         rec = {"kind": kind, "where": "bus %s addr %s" % (d.bus, d.address), "bcd": dev.bcd,
                "running": dev.firmware_running}
         if rec["running"] and not (skip_di and dev.pid == undev.PID_DI):
@@ -52,8 +55,8 @@ def ready(status):
     return all(status.get(k, {}).get("running") and status.get(k, {}).get("fpga") for k in KINDS[:2])
 
 
-def boot(fw, log, force_fpga=False):
-    return undev.bring_up(fw, settle=20.0, force_fpga=force_fpga, log=log)
+def boot(fw, log, force_fpga=False, exi_patch=True):
+    return undev.bring_up(fw, settle=20.0, force_fpga=force_fpga, log=log, exi_patch=exi_patch)
 
 
 def reset_console(log):

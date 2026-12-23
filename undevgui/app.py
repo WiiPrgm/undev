@@ -33,6 +33,7 @@ class State:
         self.ready = False
         self.phase = "idle"         # idle / waiting / booting / ready / failed / none
         self.serving = None         # Job while the disc drive is emulated
+        self.console_active = False # the Debug output page has EXI TO USB open
         self.info = None            # undevlib.ndevinfo.scan()
         self.fw = None
         self.log_widget = None
@@ -204,7 +205,8 @@ class MainWindow(QMainWindow):
         self.set_unit("Booting the NDEV…", "Loading the USB chip programs and FPGAs.", "Booting…", enabled=False)
         self.log("[ndev] booting the NDEV")
         fw, force = self.state.fw, self._force_fpga
-        background(self, lambda job: controller.boot(fw, job.log, force), on_done=self._booted,
+        patch = self.setting("ndev/exi_patch", True, type=bool)
+        background(self, lambda job: controller.boot(fw, job.log, force, patch), on_done=self._booted,
                    on_fail=lambda e: self._booted(False, e))
 
     def _booted(self, ok, error=None):
@@ -213,8 +215,8 @@ class MainWindow(QMainWindow):
         self.refresh_status(after_boot=True, boot_ok=bool(ok))
 
     def refresh_status(self, after_boot=False, boot_ok=None):
-        skip = bool(self.state.serving)
-        background(self, lambda job: controller.read_status(skip_di=skip),
+        skip, skip1 = bool(self.state.serving), bool(self.state.console_active)
+        background(self, lambda job: controller.read_status(skip_di=skip, skip_exi1=skip1),
                    on_done=lambda st: self._status(st, after_boot, boot_ok),
                    on_fail=lambda e: self._status({}, after_boot, boot_ok, e))
 
@@ -223,6 +225,8 @@ class MainWindow(QMainWindow):
             self.log("[error] status: " + error)
         if self.state.serving and "DI TO USB" in self.state.status:
             st.setdefault("DI TO USB", self.state.status["DI TO USB"])
+        if self.state.console_active and "EXI TO USB" in self.state.status:
+            st.setdefault("EXI TO USB", self.state.status["EXI TO USB"])
         self.state.status = st
         self.state.ready = controller.ready(st)
         self.state.phase = "ready" if self.state.ready else ("failed" if st else "none")
@@ -233,6 +237,8 @@ class MainWindow(QMainWindow):
                                                            ex if ex is not None else "?")
             if not st.get("EXI TO USB", {}).get("running"):
                 info += "\nEXI TO USB not running (debug output only)"
+            else:
+                info += "\nEXI TO USB running (debug output)"
             self.set_unit("NDEV ready", info, "Connected\nclick to re-check")
             self.statusBar().showMessage("NDEV ready")
             if after_boot:
