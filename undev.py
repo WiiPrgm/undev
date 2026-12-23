@@ -2,48 +2,35 @@
 """
 undev - open host-side tool for the Nintendo NDEV (Wii/RVL development unit).
 
-(Started as ndevtool.py in NDEV-20100303/NDEV-Analysis.)
+Re-implements, in Python + libusb, what Nintendo's NDEV software does on Windows:
 
-Re-implements, in Python + libusb, what the NDEV-20100303 package does on Windows:
-
-  * FX2 firmware download + Xilinx FPGA configuration
-      (normally done by DITOUSB*/EXITOUSB* drivers when the NDEV is powered on)
+  * FX2 firmware download + Xilinx FPGA configuration (boots the NDEV)
   * FPGA register protocol over bulk EP2 (OUT) / EP4 (IN), 0xBEEF terminated
-      (LibDiToUsb.dll / LibExiToUsb.dll)
-  * Optical-disc-drive emulation - answering the console's DI drive opcodes
-      (0x12, 0xA8, 0xAB, 0xE0 ...) from a disc image (what ODEM.exe does)
-  * NDEV CPU reset through the "Mr. EXI" EXI-to-USB bridge (ODEM -r)
-  * EXI2 mailbox (the CodeWarrior debugger channel, ndev_exi2_comm.dll)
+  * Optical-disc-drive emulation from a disc image (what ODEM.exe does)
+  * Console reset through the "Mr. EXI" EXI-to-USB bridge
+  * Building, packing and unpacking development discs (.dlf/.rpf, like NdevMakeDlf
+    and rdpack; byte-identical to Nintendo's output) - see undevlib/discbuild.py
 
-Everything here was derived by reverse engineering the driver package.
-IT HAS NOT BEEN TESTED AGAINST REAL HARDWARE. Read NDEV_Reference.md first.
+Tested on Windows 10 (boots the NDEV, serves an .rpf). Everything comes from reverse
+engineering Nintendo's NDEV package; none of Nintendo's files are part of undev.
 
-Requirements:  Python 3.8+ and  pip install pyusb libusb-package
-  Windows: 'undev.py setup' assigns Windows' built-in WinUSB driver to the NDEV's
-           USB devices (once per USB port; replaces Nintendo's driver if installed).
-  Linux:   'sudo python3 undev.py setup' installs a udev rule (or run undev as root).
+Requirements:  Python 3.8+,  pip install pyusb libusb-package  (+ PySide6 for the window)
 
-Disc sources for 'serve':
-  * raw images (.iso/.gcm/.rvm; --header skips bytes at the start of the file)
-  * .rpf "packed" development discs (detected automatically by their magic)
-
-First-time setup:
-  pip install pyusb libusb-package
-  python undev.py setup        (once: Windows assigns its built-in WinUSB driver,
-                                Linux installs a udev rule; --remove undoes it)
-
-Usage:
-  python undev.py [--drivers <folder>] list
-  python undev.py [--drivers <folder>] init
-  python undev.py [--drivers <folder>] info
-  python undev.py [--drivers <folder>] reset
-  python undev.py [--drivers <folder>] serve game.rpf|game.iso [--reset] [--header 0] [-v]
+Running undev.py with no command opens the window (undevgui/). Commands:
+  python undev.py                          the window: boots the NDEV, serves discs, builds .dlf/.rpf
+  python undev.py init                     boot the NDEV (load USB chip programs and FPGAs)
+  python undev.py serve game.rpf --reset   emulate the disc drive (.rpf, .dlf, .rvm, .gcm, .iso)
+  python undev.py list | info | reset
   python undev.py inspect game.rpf [--verify]
-  python undev.py [--drivers <folder>] extract out_dir
+  python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
+  python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
+  python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
+  python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
+  python undev.py setup [--remove]               Windows: WinUSB; Linux: udev rule
 
---drivers is the folder holding Nintendo's driver files (ND-Drivers-*), or a
-folder above it; by default the folder above this script and its NDEV-*
-subfolders are searched.
+Nintendo's NDEV folder (NDEV-20100303) goes next to undev.py (or in the folder above);
+--drivers / UNDEV_DRIVERS point elsewhere. Disc images are looked up in the current
+folder, --games / UNDEV_GAMES, then undev's folder.
 """
 
 import argparse
@@ -53,6 +40,9 @@ import os
 import struct
 import sys
 import time
+
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:     # for undevlib/ and undevgui/
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # --------------------------------------------------------------------------
 # Constants recovered from the drivers
@@ -164,9 +154,9 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-21.8"
+UNDEV_VERSION = "2026-12-23.1"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-GAME_EXTS = (".rpf", ".rvm", ".gcm", ".iso")
+GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso")
 
 
 def find_game(name, games_dir=None):
@@ -203,6 +193,7 @@ class FirmwareStore:
         self.root = drivers_dir
         self.di_fpga = di_fpga
         self._cache = {}
+        self.sources = {}        # name -> (file it came from, md5), for display
         # The driver folders may sit directly in drivers_dir or one level down
         # (e.g. <dir>/NDEV-20100303/ND-Drivers-...); newest package first.
         self.roots = []
@@ -253,6 +244,7 @@ class FirmwareStore:
                 errors.append("%s: checksum mismatch" % path)
                 continue
             self._cache[name] = data
+            self.sources[name] = (path, md5)
             return data
         if not errors:
             errors = ["no driver files found under: " + ", ".join(self.roots)]
@@ -1047,10 +1039,12 @@ def _kind(dev):
     return "Mr. EXI" if dev.exi_type == 2 else "EXI TO USB"
 
 
-def bring_up(fw, verbose=True, settle=20.0, force_fpga=False):
+def bring_up(fw, verbose=True, settle=20.0, force_fpga=False, log=None):
     """Download FX2 firmware where needed, wait for re-enumeration, then load FPGAs.
-    Returns True if every connected function ended up ready."""
-    log = print if verbose else (lambda *a: None)
+    Returns True if every connected function ended up ready.  log: callable(str) to
+    receive the progress lines instead of printing them (the GUI uses this)."""
+    if log is None:
+        log = print if verbose else (lambda *a: None)
     log("undev %s" % UNDEV_VERSION)
     try:
         fw.check()
@@ -1478,12 +1472,19 @@ class RpfImage:
         return lines
 
 
-def open_image(path, header=0, disc_size=None):
-    """Picks the right reader for a disc source."""
+def open_image(path, header=None, disc_size=None):
+    """Picks the right reader for a disc source: .rpf (by its magic), .dlf, or a raw image.
+    .rvm/.gcm master images start with a 0x8000-byte header, like ODEM's DlfFile.dll reads them."""
     with open(path, "rb") as f:
         head = f.read(4)
     if len(head) == 4 and struct.unpack("<I", head)[0] == RpfImage.MAGIC:
         return RpfImage(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".dlf" or head[:1] in (b"v", b"V") and head[1:4].replace(b".", b"").isdigit():
+        from undevlib.discbuild import DlfImage
+        return DlfImage(path)
+    if header is None:
+        header = 0x8000 if ext in (".rvm", ".gcm") else 0
     return DiscImage(path, header=header, disc_size=disc_size)
 
 
@@ -1492,7 +1493,11 @@ def open_image(path, header=0, disc_size=None):
 # --------------------------------------------------------------------------
 class DriveEmulator:
 
-    def __init__(self, di, image, loaded=True, verbose=False):
+    def __init__(self, di, image, loaded=True, verbose=False, out=print):
+        self.out = out                      # where start() and log() lines go
+        self.reads = 0                      # 0xA8 reads served (for the GUI)
+        self.bytes_read = 0
+        self.last_read = None               # (offset, length)
         self.di = di
         self.img = image
         self.verbose = verbose
@@ -1508,7 +1513,7 @@ class DriveEmulator:
 
     def log(self, *a):
         if self.verbose:
-            print(*a)
+            self.out(" ".join(str(x) for x in a))
 
     # lifecycle -------------------------------------------------------------
     def start(self):
@@ -1523,7 +1528,7 @@ class DriveEmulator:
             d.control_ex(0, 0x08)       # cover open
         else:
             d.control_ex(0x08, 0)       # cover closed
-        print("DI bridge ready, FPGA version %d, image %d bytes" % (
+        self.out("DI bridge ready, FPGA version %d, image %d bytes" % (
             d.fpga_version, self.img.size))
 
     def on_di_reset(self):
@@ -1666,6 +1671,9 @@ class DriveEmulator:
         self.log("  read %010X len %X sub %d" % (off, length, sub))
         self.err = 0
         self.pending = [off, length, sub]
+        self.reads += 1
+        self.bytes_read += length
+        self.last_read = (off, length)
 
     def c_seek(self, c):
         if any(c[1:4]):
@@ -1961,6 +1969,134 @@ def cmd_serve(args, fw):
             pass
 
 
+def search_dirs():
+    """Where undev looks for Nintendo's NDEV folder and SDK: its own folder, the one above."""
+    return [SCRIPT_DIR, os.path.dirname(SCRIPT_DIR)]
+
+
+def default_system_area():
+    """(path, description) of the newest SDK rvl.bin undev can find, or (None, None)."""
+    from undevlib import ndevinfo
+    for root in ndevinfo.find_sdks(search_dirs()):
+        p = os.path.join(root, "X86", "bin", "rvl.bin")
+        if os.path.exists(p):
+            return p, os.path.basename(os.path.dirname(root)) if os.path.basename(root) == "RVL_SDK" else root
+    return None, None
+
+
+def _progress_printer(label):
+    last = [0]
+
+    def p(done, total):
+        pct = int(done * 100 / total) if total else 100
+        if pct != last[0]:
+            last[0] = pct
+            sys.stdout.write("\r%s %3d%%" % (label, pct))
+            sys.stdout.flush()
+    return p
+
+
+def cmd_build(args, fw):
+    from undevlib import discbuild as db
+    sa = None
+    if args.system_area:
+        sa = db.system_area_from(args.system_area)
+    try:
+        src = db.load_game_folder(args.folder, system_area=sa)
+        if src.system_area is None:
+            p, name = default_system_area()
+            if not p:
+                sys.exit("no system area: the folder has no disc/rvl.bin and no Revolution SDK was found.\n"
+                         "Use --system-area with the SDK's X86/bin/rvl.bin or an existing .rpf.")
+            print("system area from %s" % p)
+            src.system_area = db.system_area_from(p)
+        st = db.BuildSettings(keep_boot_id=not (args.id or args.title),
+                              user_end=0x1DC000000 if args.dual_layer else 0x100000000,
+                              outer=not args.inner)
+        if args.id or args.title:
+            boot = src.boot or bytes(0x440)
+            gid = (args.id or boot[0:6].decode("latin-1")).ljust(6)[:6]
+            st.game_name, st.company = gid[:4], gid[4:]
+            st.title = args.title or boot[0x20:0x60].split(b"\0")[0].decode("latin-1")
+        lay = db.make_layout(src, st)
+    except db.BuildError as e:
+        sys.exit("build failed: %s" % e)
+    for w in lay.warnings:
+        print("warning: " + w)
+    print(lay.summary())
+    if args.output.lower().endswith(".dlf"):
+        for f in db.write_dlf(lay, args.output, absolute=args.absolute):
+            print("wrote " + f)
+    else:
+        n = db.write_rpf(lay, args.output, progress=_progress_printer("writing"))
+        print("\nwrote %s (%d bytes)" % (args.output, n))
+
+
+def cmd_unpack(args, fw):
+    from undevlib import discbuild as db
+    img = open_image(args.image)
+    name = os.path.splitext(os.path.basename(args.image))[0]
+    lay = db.unpack(img, args.out_dir, name=name, progress=_progress_printer("unpacking"))
+    print("\n" + lay.summary())
+    print("game folder: %s  (sys/, files/, disc/rvl.bin, %s.dlf)" % (args.out_dir, name))
+
+
+def cmd_pack(args, fw):
+    from undevlib import discbuild as db
+    try:
+        lay = db.layout_from_dlf(args.dlf)
+    except (db.BuildError, db.DlfError, OSError) as e:
+        sys.exit("pack failed: %s" % e)
+    n = db.write_rpf(lay, args.output, progress=_progress_printer("packing"))
+    print("\nwrote %s (%d bytes)" % (args.output, n))
+
+
+def cmd_ndev_info(args, fw):
+    from undevlib import ndevinfo
+    dirs = [args.drivers] if args.drivers else search_dirs()
+    info = ndevinfo.scan(dirs, fw)
+    for p in info["packages"]:
+        print("NDEV package %s  (%s)" % (p["name"], p.get("date") or "?"))
+        for d, kind, titles in p.get("changelog", [])[:3]:
+            print("  %s %s: %s" % (d, kind, "; ".join(titles)))
+        for d in p["drivers"]:
+            for i in d["infs"]:
+                print("  driver %s/%s  %s" % (d["name"], i["file"], i["driver_ver"]))
+            for f in d["files"]:
+                print("    %-24s %s" % (f["file"], f["version"] or ""))
+        for i in p["installers"]:
+            print("  installer %s  (%d files)" % (i["name"], len(i["tools"])))
+            for t in i["tools"]:
+                if t.get("version"):
+                    print("    %-24s %-10s %s" % (t["file"], t["version"], t.get("description") or ""))
+    print("firmware:")
+    for label, name, status, src in info["firmware"]:
+        print("  %-26s %s  %s" % (label, status, src))
+    for s in info["sdks"]:
+        r = s.get("rvl_bin", {})
+        print("SDK %s  %s  rvl.bin: %s, IOS %s, title %s" % (s["name"], s.get("version") or "",
+              r.get("signed", "-"), r.get("ios", "-"), r.get("title_id", "-")))
+    d = ndevinfo.default_ddf(info)
+    if d:
+        print("NdevRun.ddf defaults: %s%s %r, FSTuserEnd %#x, LbaAlign %s" % (
+            d["game_name"], d["company"], d["title"], d["user_end"],
+            ", ".join("%s:%#x" % (p, a) for _x, p, a in d["lba_align"])))
+    inst = info["installed"]
+    for k, v in inst.items():
+        if k not in ("settings", "tools"):
+            print("installed %s: %s" % (k, v))
+
+
+def run_gui():
+    import importlib.util
+    if importlib.util.find_spec("PySide6") is None:
+        print("The undev window needs PySide6:  pip install PySide6\n"
+              "(or use the commands: python undev.py --help)")
+        return 1
+    from undevgui.app import main as gui_main
+    return gui_main()
+
+
 def main():
     ap = argparse.ArgumentParser(prog="undev", description=__doc__.split("\n\n")[0].strip())
     ap.add_argument("--drivers", default=os.environ.get("UNDEV_DRIVERS"),
@@ -1972,7 +2108,12 @@ def main():
     ap.add_argument("--di-fpga", choices=("2009", "2007"), default="2009",
                     help="DI FPGA bitstream: 2009 (64-bit driver) or 2007 (32-bit driver)")
     ap.add_argument("--serial", type=lambda s: int(s, 16), help="NDEV serial (hex) to use")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
+    g = sub.add_parser("gui", help="open the undev window (also what running undev.py with no command does)")
+    g.add_argument("--no-connect", action="store_true", help="don't boot the NDEV on start")
+    g.add_argument("--no-elevate", action="store_true", help="Windows: don't ask for administrator rights")
+    g.add_argument("--no-mockups", action="store_true", help="hide the proposed (mockup) pages")
+    g.add_argument("--screenshots", action="store_true", help=argparse.SUPPRESS)
     st = sub.add_parser("setup", help="one-time driver setup (Windows: WinUSB; Linux: udev rule)")
     st.add_argument("--remove", action="store_true", help="undo the setup")
     st.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
@@ -1987,7 +2128,7 @@ def main():
     e.add_argument("out_dir")
     s = sub.add_parser("serve")
     s.add_argument("image")
-    s.add_argument("--header", type=lambda v: int(v, 0), default=0,
+    s.add_argument("--header", type=lambda v: int(v, 0), default=None,
                    help="bytes to skip at file start (0x8000 = how DlfFile.dll reads .gcm/.rvm)")
     s.add_argument("--disc-size", type=lambda v: int(v, 0),
                    help="report this disc size (zero-fill past end of file)")
@@ -1995,11 +2136,33 @@ def main():
     s.add_argument("-v", "--verbose", action="store_true")
     i = sub.add_parser("inspect", help="describe a disc source without touching the NDEV")
     i.add_argument("image")
-    i.add_argument("--header", type=lambda v: int(v, 0), default=0)
+    i.add_argument("--header", type=lambda v: int(v, 0), default=None)
     i.add_argument("--verify", action="store_true",
                    help=".rpf: check every FST file against the table")
     i.add_argument("--entries", action="store_true", help=".rpf: list the table")
+    b = sub.add_parser("build", help="make an .rpf or .dlf from a game folder (sys/ + files/)")
+    b.add_argument("folder", help="folder with sys/ (boot.bin, bi2.bin, apploader.img, main.dol) and files/")
+    b.add_argument("output", help="output .rpf, or .dlf (writes .rcf and .dsf next to it)")
+    b.add_argument("--system-area", metavar="FILE",
+                   help="take disc 0x40000-0x840000 (partition table, dev-signed ticket/TMD) from this "
+                        "SDK rvl.bin, .rpf or .rcf (default: the folder's disc/rvl.bin, else the SDK's)")
+    b.add_argument("--id", help="6-character game ID (default: from sys/boot.bin)")
+    b.add_argument("--title", help="disc title (default: from sys/boot.bin)")
+    b.add_argument("--dual-layer", action="store_true", help="FSTuserEnd 0x1DC000000 instead of 0x100000000")
+    b.add_argument("--inner", action="store_true", help="lay files out from the inside instead of the outer edge")
+    b.add_argument("--absolute", action="store_true", help=".dlf: write absolute paths (for Nintendo's ODEM)")
+    up = sub.add_parser("unpack", help="unpack an .rpf (or .dlf) into an editable game folder")
+    up.add_argument("image")
+    up.add_argument("out_dir")
+    pk = sub.add_parser("pack", help="pack a .dlf (with its .rcf, .dsf and files) into one .rpf")
+    pk.add_argument("dlf")
+    pk.add_argument("output")
+    sub.add_parser("ndev-info", help="show what undev reads from the NDEV folder, SDK and NDEV software")
+    if len(sys.argv) == 1:
+        return run_gui()
     args = ap.parse_args()
+    if args.cmd is None or args.cmd == "gui":
+        return run_gui()
     if args.drivers:
         fw = FirmwareStore(args.drivers, args.di_fpga)
     else:
@@ -2025,7 +2188,8 @@ def main():
         sys.exit(0 if ok else 1)
     else:
         {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
-         "inspect": cmd_inspect, "setup": cmd_setup}[args.cmd](args, fw)
+         "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
+         "pack": cmd_pack, "ndev-info": cmd_ndev_info}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

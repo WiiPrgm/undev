@@ -1,0 +1,77 @@
+import os
+from PySide6.QtWidgets import QFormLayout, QCheckBox, QComboBox, QHBoxLayout
+from .base import Page
+from ..widgets import Card, PathRow, muted, section
+
+
+class SettingsPage(Page):
+    title = "Settings"
+    scrollable = True
+
+    def __init__(self, win):
+        super().__init__(win)
+        s = win.settings
+        self.lay.addWidget(muted("Saved in %s" % os.path.normpath(s.fileName())))
+
+        c = Card(pad=20, spacing=12)
+        c.lay.addWidget(section("Folders"))
+        f = QFormLayout(); f.setSpacing(12); f.setHorizontalSpacing(18)
+        self.ndev = PathRow("Automatic: undev's folder, then the folder above it", mode="dir",
+                            on_change=lambda v: self._set("paths/ndev", v, rescan=True))
+        self.ndev.set(win.setting("paths/ndev", ""))
+        self.games = PathRow("Automatic: undev's folder and UNDEV_GAMES", mode="dir",
+                             on_change=lambda v: self._set("paths/games", v, games=True))
+        self.games.set(win.setting("paths/games", ""))
+        f.addRow("NDEV folder", self.ndev)
+        f.addRow("", muted("The folder that holds Nintendo's NDEV-20100303 (and optionally the Revolution SDK)."))
+        f.addRow("Games folder", self.games)
+        f.addRow("", muted("Disc images (.rpf, .dlf, .rvm, .iso) and unpacked game folders listed on the Disc drive page."))
+        c.lay.addLayout(f)
+        self.lay.addWidget(c)
+
+        n = Card(pad=20, spacing=12)
+        n.lay.addWidget(section("NDEV"))
+        self.auto = self._check("Boot the NDEV when undev starts (keeps looking for 30 s)", "ndev/auto_boot", True)
+        n.lay.addWidget(self.auto)
+        h = QHBoxLayout()
+        self.fpga = QComboBox(); self.fpga.addItems(["2009 (64-bit driver, default)", "2007 (32-bit driver)"])
+        self.fpga.setCurrentIndex(0 if win.setting("ndev/di_fpga", "2009") == "2009" else 1)
+        self.fpga.currentIndexChanged.connect(lambda i: self._set("ndev/di_fpga", "2009" if i == 0 else "2007", rescan=True))
+        h.addWidget(muted("DI FPGA bitstream")); h.addWidget(self.fpga); h.addStretch(1)
+        n.lay.addLayout(h)
+        n.lay.addWidget(muted("Nintendo shipped two DI FPGA designs. Both boot games; 2009 is what the newest driver loads."))
+        self.lay.addWidget(n)
+
+        d = Card(pad=20, spacing=12)
+        d.lay.addWidget(section("Disc drive"))
+        d.lay.addWidget(self._check("Reset the console after loading a disc", "drive/reset_after", True))
+        d.lay.addWidget(self._check("Log every drive command (slower)", "drive/verbose", False))
+        self.lay.addWidget(d)
+
+        w = Card(pad=20, spacing=12)
+        w.lay.addWidget(section("Window"))
+        w.lay.addWidget(self._check("Windows: ask for administrator rights when undev starts", "windows/elevate", True,
+                                    "Needed to put WinUSB back on the NDEV's chips after they reconnect. "
+                                    "Without it, Windows asks each time."))
+        w.lay.addWidget(self._check("Hide the proposed (mockup) pages", "ui/hide_mockups", False,
+                                    "Takes effect the next time undev starts."))
+        self.lay.addWidget(w)
+        self.lay.addStretch(1)
+
+    def _check(self, text, key, default, tip=None):
+        cb = QCheckBox(text)
+        cb.setChecked(self.win.setting(key, default, type=bool))
+        cb.toggled.connect(lambda v: self._set(key, v))
+        if tip:
+            cb.setToolTip(tip)
+        return cb
+
+    def _set(self, key, value, rescan=False, games=False):
+        self.win.settings.setValue(key, value)
+        self.win.settings.sync()
+        self.win.log("[settings] %s = %s" % (key, value))
+        if rescan:
+            self.win.state.fw = self.win.make_firmware_store()
+            self.win.pages[self.win.page_labels.index("NDEV software")].rescan()
+        if games:
+            self.win.pages[self.win.page_labels.index("Disc drive")].scan_games()

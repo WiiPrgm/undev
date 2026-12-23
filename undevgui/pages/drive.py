@@ -1,0 +1,246 @@
+import bisect, os
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QHBoxLayout, QComboBox, QCheckBox, QFileDialog, QGridLayout, QLabel
+from .base import Page
+from ..widgets import Card, StatTile, banner, button, muted, section, kv_grid, set_banner, human
+from ..jobs import background
+from .. import controller
+import undev
+
+FILTER = "Disc images (*.rpf *.dlf *.rvm *.gcm *.iso);;All files (*)"
+
+
+class DrivePage(Page):
+    title = "Disc drive"
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.serve_btn = button("Serve", "Primary", self.serve,
+                                "Emulate the console's disc drive with this image")
+        self.stop_btn = button("Stop", fn=self.stop)
+        self.header.addWidget(self.stop_btn); self.header.addWidget(self.serve_btn)
+        self.banner = banner("")
+        self.lay.addWidget(self.banner)
+
+        row = QHBoxLayout(); row.setSpacing(16)
+        left = Card(pad=20, spacing=12)
+        left.lay.addWidget(section("Disc image"))
+        pick = QHBoxLayout()
+        self.combo = QComboBox(); self.combo.setMinimumWidth(320)
+        self.combo.currentIndexChanged.connect(self._picked)
+        pick.addWidget(self.combo, 1)
+        self.browse_btn = button("Browse…", fn=self.browse)
+        self.rescan_btn = button("Rescan", fn=self.scan_games, tip="Look for disc images in the games folders again")
+        pick.addWidget(self.browse_btn); pick.addWidget(self.rescan_btn)
+        left.lay.addLayout(pick)
+        self.where = muted("")
+        left.lay.addWidget(self.where)
+        self.info_w, self.set_info = kv_grid()
+        left.lay.addWidget(self.info_w)
+        self.reset_cb = QCheckBox("Reset the console after loading the disc")
+        self.reset_cb.setChecked(win.setting("drive/reset_after", True, type=bool))
+        self.reset_cb.toggled.connect(lambda v: win.settings.setValue("drive/reset_after", v))
+        self.verbose_cb = QCheckBox("Log every drive command (slower)")
+        self.verbose_cb.setChecked(win.setting("drive/verbose", False, type=bool))
+        self.verbose_cb.toggled.connect(lambda v: win.settings.setValue("drive/verbose", v))
+        left.lay.addWidget(self.reset_cb); left.lay.addWidget(self.verbose_cb)
+        left.lay.addStretch(1)
+        row.addWidget(left, 3)
+
+        right = QGridLayout(); right.setSpacing(12)
+        self.t_state, self.t_reads = StatTile("Drive"), StatTile("Reads")
+        self.t_bytes, self.t_last = StatTile("Data sent"), StatTile("Last read")
+        right.addWidget(self.t_state, 0, 0); right.addWidget(self.t_reads, 0, 1)
+        right.addWidget(self.t_bytes, 1, 0); right.addWidget(self.t_last, 1, 1)
+        mock = Card(pad=16, spacing=8)
+        h = QHBoxLayout(); h.addWidget(section("Cover and disc swap")); tag = QLabel("MOCKUP"); tag.setObjectName("MockTag")
+        h.addWidget(tag); h.addStretch(1); mock.lay.addLayout(h)
+        mock.lay.addWidget(muted("Proposed: open and close the drive cover and swap the image while the game "
+                                 "runs, to test disc-change handling and two-disc games (.mdf)."))
+        mh = QHBoxLayout()
+        for t in ("Open cover", "Close cover", "Swap disc…"):
+            b = button(t); b.setEnabled(False); mh.addWidget(b)
+        mock.lay.addLayout(mh)
+        right.addWidget(mock, 2, 0, 1, 2)
+        right.setRowStretch(3, 1)
+        row.addLayout(right, 2)
+        self.lay.addLayout(row, 1)
+
+        self.images = []            # [(label, path)]
+        self.info = None
+        self.filemap = None         # ([abs offsets], [(offset, size, name)])
+        self.timer = QTimer(self); self.timer.setInterval(500); self.timer.timeout.connect(self._tick)
+        self.scan_games()
+
+    # -------------------------------------------------------------- images
+    def scan_games(self):
+        seen, imgs = set(), []
+        for d in self.win.games_dirs():
+            try:
+                names = sorted(os.listdir(d), key=str.lower)
+            except OSError:
+                continue
+            for n in names:
+                p = os.path.join(d, n)
+                if n.lower().endswith(undev.GAME_EXTS) and os.path.isfile(p) and os.path.realpath(p) not in seen:
+                    seen.add(os.path.realpath(p)); imgs.append((n, p))
+                elif os.path.isdir(p):           # an unpacked game folder: its .dlf
+                    for m in sorted(os.listdir(p)) if os.access(p, os.R_OK) else []:
+                        q = os.path.join(p, m)
+                        if m.lower().endswith(".dlf") and os.path.realpath(q) not in seen:
+                            seen.add(os.path.realpath(q)); imgs.append((os.path.join(n, m), q))
+        last = self.win.setting("drive/last", "")
+        if last and os.path.exists(last) and os.path.realpath(last) not in seen:
+            imgs.insert(0, (os.path.basename(last), last))
+        self.images = imgs
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        for label, _p in imgs:
+            self.combo.addItem(label)
+        if not imgs:
+            self.combo.addItem("No disc images found: use Browse…")
+        idx = next((i for i, (_l, p) in enumerate(imgs) if p == last), 0)
+        self.combo.setCurrentIndex(idx)
+        self.combo.blockSignals(False)
+        self._picked(idx)
+
+    def browse(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Choose a disc image", self.win.setting("paths/games", ""), FILTER)
+        if p:
+            self.win.settings.setValue("drive/last", os.path.normpath(p))
+            self.scan_games()
+
+    def path(self):
+        i = self.combo.currentIndex()
+        return self.images[i][1] if 0 <= i < len(self.images) else None
+
+    def _picked(self, i):
+        p = self.path()
+        self.info, self.filemap = None, None
+        if not p:
+            self.where.setText("Put disc images (.rpf, .dlf, .rvm, .iso) in undev's folder or your games folder.")
+            self.set_info([])
+            self.refresh()
+            return
+        self.where.setText(p)
+        self.set_info([("Reading…", "")])
+        background(self.win, lambda job: self._inspect(p), on_done=self._inspected, log=False,
+                   on_fail=lambda e: self._inspected({"path": p, "error": e.split("\n")[0]}))
+
+    def _inspect(self, p):
+        from undevlib.discbuild import image_info, read_fst
+        info = image_info(p)
+        fm = None
+        try:
+            img = undev.open_image(p)
+            pd = getattr(img, "part_data", None) or 0x840000
+            if info.get("files") is not None:
+                ents = read_fst(lambda o, n: img.read(pd + o, n)[0])[0]
+                lst = sorted((pd + off, size, "/".join(parts)) for parts, d, off, size in ents if not d)
+                fm = ([e[0] for e in lst], lst)
+        except Exception:
+            pass
+        info["_filemap"] = fm
+        return info
+
+    def _inspected(self, info):
+        if info.get("path") != self.path():
+            return
+        self.info, self.filemap = info, info.pop("_filemap", None)
+        if info.get("error"):
+            self.set_info([("Problem", info["error"])])
+        else:
+            rows = [("Type", info.get("type")), ("Game ID", info.get("game_id")), ("Title", info.get("title")),
+                    ("Size", "%s (emulated disc %#x)" % (human(info.get("bytes")), info.get("size", 0)))]
+            if info.get("files") is not None:
+                rows.append(("Files", info["files"]))
+            if info.get("wii"):
+                rows.append(("Hashing / encryption", "%s / %s" % ("on" if info.get("hashing") else "off",
+                                                                 "on" if info.get("encryption") else "off")))
+                rows.append(("Signed", "%s · IOS %s · title %s" % (info.get("signed") or "?", info.get("ios", "?"),
+                                                                    info.get("title_id") or "?")))
+            elif info.get("gamecube"):
+                rows.append(("Format", "GameCube disc"))
+            for n in info.get("notes", []):
+                rows.append(("Note", n))
+            self.set_info(rows)
+        self.refresh()
+
+    # -------------------------------------------------------------- serving
+    def serve(self):
+        p = self.path()
+        if not p or self.state.serving:
+            return
+        if not self.state.ready:
+            self.win.alert("Disc drive", "The NDEV isn't booted yet. Boot it first (sidebar → Connect).")
+            return
+        self.win.settings.setValue("drive/last", p)
+        reset, verbose = self.reset_cb.isChecked(), self.verbose_cb.isChecked()
+        self.win.log("[drive] serving %s" % p)
+        job = background(self.win, lambda j: controller.serve(j, p, reset, verbose),
+                         on_done=lambda r: self._stopped(None), on_fail=lambda e: self._stopped(e))
+        self.state.serving = job
+        self.serving_path = p
+        self.timer.start()
+        self.win.refresh_pages()
+
+    def stop(self):
+        job = self.state.serving
+        if job is not None:
+            job.cancel = True
+            if getattr(job, "emu", None):
+                job.emu.running = False
+
+    def _stopped(self, error):
+        self.timer.stop()
+        self.state.serving = None
+        if error:
+            self.win.log("[drive] stopped: " + error)
+            set_banner(self.banner, "Stopped: " + error.split("\n")[0], warn=True)
+            self.win.refresh_status()
+        else:
+            self.win.log("[drive] stopped")
+        self.win.refresh_pages()
+
+    def _tick(self):
+        job = self.state.serving
+        emu = getattr(job, "emu", None) if job else None
+        if not emu:
+            return
+        self.t_reads.set("{:,}".format(emu.reads), "0xA8 reads served")
+        self.t_bytes.set(human(emu.bytes_read), "since the disc was loaded")
+        if emu.last_read:
+            off, ln = emu.last_read
+            name = self._file_at(off)
+            self.t_last.set("%#x" % off, "%s · %s" % (name or "system area", human(ln)))
+
+    def _file_at(self, off):
+        if not self.filemap:
+            return None
+        starts, lst = self.filemap
+        i = bisect.bisect_right(starts, off) - 1
+        if i >= 0 and lst[i][0] <= off < lst[i][0] + max(lst[i][1], 1):
+            return lst[i][2]
+        return None
+
+    def refresh(self):
+        serving = self.state.serving is not None
+        self.serve_btn.setEnabled(not serving and bool(self.path()) and self.state.ready and
+                                  not (self.info or {}).get("error"))
+        self.stop_btn.setEnabled(serving)
+        for wdg in (self.combo, self.browse_btn, self.rescan_btn):
+            wdg.setEnabled(not serving)
+        if serving:
+            self.t_state.set("Serving", os.path.basename(getattr(self, "serving_path", "")), "ok")
+            set_banner(self.banner, "Serving %s. Turn on or reset the console to boot it." %
+                       os.path.basename(getattr(self, "serving_path", "")))
+        else:
+            self.t_state.set("Idle", "no disc loaded", "muted")
+            if not self.state.ready:
+                set_banner(self.banner, "Boot the NDEV first (sidebar → Connect); then choose an image and click Serve.",
+                           warn=self.state.phase in ("none", "failed"))
+            elif not self.banner.text().startswith("Stopped"):
+                set_banner(self.banner, "")
+        if not serving:
+            self.t_reads.set("0", "0xA8 reads served"); self.t_bytes.set("0 bytes", "since the disc was loaded")
+            self.t_last.set("–", "offset and file")

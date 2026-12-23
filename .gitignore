@@ -25,3 +25,6 @@ firmware/
 
 __pycache__/
 *.pyc
+
+# GUI screenshots (undev.py gui --screenshots)
+screenshots/
