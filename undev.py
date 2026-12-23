@@ -27,6 +27,7 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
   python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
   python undev.py console [--serial COM3]        the console's debug output (OSReport)
+  python undev.py games                          the discs in the games folder (and subfolders)
   python undev.py setup [--remove]               Windows: WinUSB; Linux: udev rule
 
 Nintendo's NDEV folder (NDEV-20100303) goes next to undev.py (or in the folder above);
@@ -155,14 +156,14 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.2"
+UNDEV_VERSION = "2026-12-23.3"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso")
 
 
 def find_game(name, games_dir=None):
-    """Resolve a disc image name: as given (relative to the current folder), then in
-    --games / UNDEV_GAMES, then in undev.py's folder."""
+    """Resolve a disc image name: as given (relative to the current folder), then in the
+    games folder (--games / UNDEV_GAMES, else undev.py's folder) and its subfolders."""
     if os.path.exists(name):
         return name
     places = [d for d in (games_dir, SCRIPT_DIR) if d]
@@ -170,17 +171,22 @@ def find_game(name, games_dir=None):
         p = os.path.join(d, name)
         if os.path.exists(p):
             return p
-    found = []
-    for d in [os.getcwd()] + places:
-        try:
-            found += sorted(f for f in os.listdir(d) if f.lower().endswith(GAME_EXTS))
-        except OSError:
-            pass
-    msg = "can't find disc image %r.\n  looked in: %s" % (
+    from undevlib import library
+    hits, listed = [], []
+    for d in places:
+        games, _note = library.scan(d)
+        listed += [g["rel"] for g in games if g["kind"] != "folder"]
+        hits += [g["path"] for g in games if os.path.basename(g["path"]).lower() == os.path.basename(name).lower()]
+    hits = list(dict.fromkeys(os.path.normpath(h) for h in hits))
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        sys.exit("several discs are called %r:\n  %s\n  (use the full path)" % (name, "\n  ".join(hits)))
+    msg = "can't find disc image %r.\n  looked in: %s (and its subfolders)" % (
         name, ", ".join([os.getcwd()] + places))
-    if found:
-        msg += "\n  disc images there: " + ", ".join(dict.fromkeys(found))
-    msg += "\n  (use a full path, or --games FOLDER)"
+    if listed:
+        msg += "\n  discs there: " + ", ".join(listed[:12]) + (" …" if len(listed) > 12 else "")
+    msg += "\n  (use a full path, or --games FOLDER; 'undev.py games' lists them)"
     sys.exit(msg)
 
 
@@ -2284,6 +2290,21 @@ def cmd_console(args, fw):
         sys.exit("\nEXI TO USB stopped answering (%s)" % e)
 
 
+def cmd_games(args, fw):
+    from undevlib import library
+    folder = args.games or SCRIPT_DIR
+    games, note = library.scan(folder)
+    print("games folder: %s" % folder)
+    if note:
+        print("note: " + note)
+    if not games:
+        print("no .rpf, .dlf or .rvm discs here or in its subfolders")
+    for g in games:
+        d = library.details(g)
+        print("  %-6s  %-6s  %-34s  %s" % (g["kind"].lstrip(".") if g["kind"] != "folder" else "folder",
+                                          d.get("game_id") or "", (d.get("title") or d.get("error") or "")[:34], g["rel"]))
+
+
 def cmd_ndev_info(args, fw):
     from undevlib import ndevinfo
     dirs = [args.drivers] if args.drivers else search_dirs()
@@ -2393,6 +2414,7 @@ def main():
     pk.add_argument("dlf")
     pk.add_argument("output")
     sub.add_parser("ndev-info", help="show what undev reads from the NDEV folder, SDK and NDEV software")
+    sub.add_parser("games", help="list the discs in the games folder and its subfolders")
     co = sub.add_parser("console", help="show the console's debug output (OSReport)")
     co.add_argument("--serial", metavar="PORT", help="read a serial port (e.g. COM3) instead of EXI TO USB")
     co.add_argument("--peek", action="store_true",
@@ -2431,7 +2453,7 @@ def main():
     else:
         {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
          "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
-         "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console}[args.cmd](args, fw)
+         "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console, "games": cmd_games}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

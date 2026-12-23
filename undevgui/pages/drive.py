@@ -30,7 +30,7 @@ class DrivePage(Page):
         self.combo.currentIndexChanged.connect(self._picked)
         pick.addWidget(self.combo, 1)
         self.browse_btn = button("Browse…", fn=self.browse)
-        self.rescan_btn = button("Rescan", fn=self.scan_games, tip="Look for disc images in the games folders again")
+        self.rescan_btn = button("Rescan", fn=win.rescan_library, tip="Look through the games folder again")
         pick.addWidget(self.browse_btn); pick.addWidget(self.rescan_btn)
         left.lay.addLayout(pick)
         self.where = muted("")
@@ -74,41 +74,42 @@ class DrivePage(Page):
 
     # -------------------------------------------------------------- images
     def scan_games(self):
-        seen, imgs = set(), []
-        for d in self.win.games_dirs():
-            try:
-                names = sorted(os.listdir(d), key=str.lower)
-            except OSError:
-                continue
-            for n in names:
-                p = os.path.join(d, n)
-                if n.lower().endswith(undev.GAME_EXTS) and os.path.isfile(p) and os.path.realpath(p) not in seen:
-                    seen.add(os.path.realpath(p)); imgs.append((n, p))
-                elif os.path.isdir(p):           # an unpacked game folder: its .dlf
-                    for m in sorted(os.listdir(p)) if os.access(p, os.R_OK) else []:
-                        q = os.path.join(p, m)
-                        if m.lower().endswith(".dlf") and os.path.realpath(q) not in seen:
-                            seen.add(os.path.realpath(q)); imgs.append((os.path.join(n, m), q))
+        """Fill the list from the game library (plus a disc chosen with Browse… elsewhere)."""
+        imgs = [(g["rel"], g["path"]) for g in self.state.library if g["kind"] != "folder"]
+        seen = {os.path.realpath(p) for _l, p in imgs}
         last = self.win.setting("drive/last", "")
         if last and os.path.exists(last) and os.path.realpath(last) not in seen:
-            imgs.insert(0, (os.path.basename(last), last))
+            imgs.insert(0, ("%s  (outside the games folder)" % os.path.basename(last), last))
+        cur = self.path()
         self.images = imgs
         self.combo.blockSignals(True)
         self.combo.clear()
         for label, _p in imgs:
             self.combo.addItem(label)
         if not imgs:
-            self.combo.addItem("No disc images found: use Browse…")
-        idx = next((i for i, (_l, p) in enumerate(imgs) if p == last), 0)
+            self.combo.addItem("No discs in the games folder: use Browse…" if not self.state.library_scanning
+                               else "Looking for games…")
+        want = cur if cur and any(p == cur for _l, p in imgs) else last
+        idx = next((i for i, (_l, p) in enumerate(imgs) if p == want), 0)
         self.combo.setCurrentIndex(idx)
         self.combo.blockSignals(False)
-        self._picked(idx)
+        if self.path() != cur or self.info is None:
+            self._picked(idx)
+
+    library_changed = scan_games
+
+    def select_path(self, path):
+        """Show `path` in the list (adding it if it's outside the games folder)."""
+        self.win.settings.setValue("drive/last", path)
+        self.scan_games()
+        i = next((k for k, (_l, p) in enumerate(self.images) if os.path.normcase(p) == os.path.normcase(path)), None)
+        if i is not None and i != self.combo.currentIndex():
+            self.combo.setCurrentIndex(i)
 
     def browse(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Choose a disc image", self.win.setting("paths/games", ""), FILTER)
+        p, _ = QFileDialog.getOpenFileName(self, "Choose a disc image", self.win.games_folder(), FILTER)
         if p:
-            self.win.settings.setValue("drive/last", os.path.normpath(p))
-            self.scan_games()
+            self.select_path(os.path.normpath(p))
 
     def path(self):
         i = self.combo.currentIndex()
@@ -118,7 +119,7 @@ class DrivePage(Page):
         p = self.path()
         self.info, self.filemap = None, None
         if not p:
-            self.where.setText("Put disc images (.rpf, .dlf, .rvm, .iso) in undev's folder or your games folder.")
+            self.where.setText("Put discs (.rpf, .dlf, .rvm) in the games folder (%s), or use Browse…" % self.win.games_folder())
             self.set_info([])
             self.refresh()
             return
@@ -175,6 +176,7 @@ class DrivePage(Page):
             self.win.alert("Disc drive", "The NDEV isn't booted yet. Boot it first (sidebar → Connect).")
             return
         self.win.settings.setValue("drive/last", p)
+        self.win.mark_served(p)
         reset, verbose = self.reset_cb.isChecked(), self.verbose_cb.isChecked()
         self.win.log("[drive] serving %s" % p)
         job = background(self.win, lambda j: controller.serve(j, p, reset, verbose),

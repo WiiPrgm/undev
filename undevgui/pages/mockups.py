@@ -1,49 +1,15 @@
 """Proposed features, drawn with sample data so they can be approved or rejected."""
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter, QColor
-from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QWidget, QLineEdit, QFormLayout, QLabel
+from PySide6.QtWidgets import QHBoxLayout, QGridLayout, QWidget, QLineEdit, QFormLayout
 from .base import Page
-from ..widgets import Card, StatTile, button, section, table, fill, mock_banner, kv_grid
+from ..widgets import Card, StatTile, button, section, table, fill, mock_banner
 
 
 def _disabled(*btns):
     for b in btns:
         b.setEnabled(False)
     return btns
-
-
-class LibraryMock(Page):
-    title = "Game library"
-
-    def __init__(self, win):
-        super().__init__(win)
-        self.lay.addWidget(mock_banner("Every disc image and unpacked game in your games folders in one list, with "
-                                       "the facts undev can read from each, and one-click serving."))
-        for b in _disabled(button("Rescan"), button("Serve", "Primary")):
-            self.header.addWidget(b)
-        row = QHBoxLayout(); row.setSpacing(16)
-        t = table(["Game ID", "Title", "Type", "Signed", "IOS", "Files", "Size", "Last served"], stretch=1, mono=False)
-        fill(t, [("RABAZZ", "Sample Game Name", ".rpf", "dev", "53", "455", "85.7 MB", "today 22:14"),
-                 ("RTSTZZ", "Channel test", ".rpf", "dev", "13", "26", "13.7 MB", "–"),
-                 ("RTST01", "Test build", ".dlf (folder)", "dev", "53", "26", "3.1 MB", "–"),
-                 ("RMCE01", "Example retail ISO", ".iso", "retail: re-sign first", "36", "?", "4.4 GB", "–")],
-             [None, None, None, "bad"])
-        row.addWidget(t, 3)
-        d = Card(pad=18, spacing=8)
-        d.lay.addWidget(section("RABAZZ · Sample Game Name"))
-        art = QLabel("Banner / box art\n(from opening.bnr)"); art.setAlignment(Qt.AlignCenter)
-        art.setFixedHeight(150); art.setStyleSheet("background:#1E252E; border-radius:8px; color:#AEB6C2;")
-        d.lay.addWidget(art)
-        w, setp = kv_grid([("File", "game.rpf"), ("Built", "with SDK 3.2"), ("Apploader", "2008/10/02"),
-                           ("Notes", "Your own notes per game")])
-        d.lay.addWidget(w)
-        g = QGridLayout()
-        for i, b in enumerate(_disabled(button("Serve", "Primary"), button("Inspect"), button("Unpack…"), button("Show file"))):
-            g.addWidget(b, i // 2, i % 2)
-        d.lay.addLayout(g); d.lay.addStretch(1)
-        d.setFixedWidth(300)
-        row.addWidget(d)
-        self.lay.addLayout(row, 1)
 
 
 class _Heat(QWidget):

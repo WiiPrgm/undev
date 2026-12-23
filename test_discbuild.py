@@ -131,6 +131,28 @@ def main():
         f2 = img2.fst_files()[0]
         check(h2["game_id"] == "RNEW01" and h2["title"] == "New title" and img2.size == 0x1DC000000
               and min(o for o, _l, _n in f2 if _l) < 0x100000, "new ID/title, inner layout, dual-layer size")
+        # game library: one folder, subfolders, skip tools and the games' own files
+        from undevlib import library
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(os.path.join(lib, "NDEV-20100303", "x"))
+        os.makedirs(os.path.join(lib, "RVL_SDK-3_2", "y"))
+        os.makedirs(os.path.join(lib, "a", "b"))
+        shutil.copy(rpf, os.path.join(lib, "a", "b", "deep.rpf"))
+        shutil.copy(rpf, os.path.join(lib, "NDEV-20100303", "x", "skip.rpf"))
+        shutil.copy(rpf, os.path.join(lib, "RVL_SDK-3_2", "y", "skip.rpf"))
+        open(os.path.join(lib, "master.RVM"), "wb").close()
+        shutil.copytree(out, os.path.join(lib, "Unpacked"))
+        open(os.path.join(lib, "Unpacked", "files", "decoy.rpf"), "wb").close()
+        shutil.copytree(root, os.path.join(lib, "Extracted"))            # sys/ + files/, no .dlf
+        games, note = library.scan(lib)
+        got = sorted((g["kind"], g["rel"].replace(os.sep, "/")) for g in games)
+        check(got == [(".dlf", "Unpacked/game.dlf"), (".rpf", "a/b/deep.rpf"), (".rvm", "master.RVM"),
+                      ("folder", "Extracted/")] and note is None,
+              "library: .rpf/.dlf/.rvm in subfolders, unbuilt game folders; skips NDEV, SDK and files/")
+        d = library.details(next(g for g in games if g["kind"] == ".dlf"))
+        check(d["game_id"] == "RTSTZZ" and d["files"] == 8, "library details read the .dlf's disc")
+        check(library.find(lib, "DEEP.rpf") == [os.path.join(lib, "a", "b", "deep.rpf")],
+              "library: a disc is found by name in a subfolder")
         print("all disc build checks passed")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

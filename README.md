@@ -21,15 +21,15 @@ sidebar does the same later.
 | Page | What it does |
 | --- | --- |
 | NDEV | The three USB chips, both FPGAs, serial number; Boot, Reload FPGAs, Reset console |
-| Disc drive | Pick a disc image (.rpf, .dlf, .rvm, .gcm, .iso, or an unpacked game folder), see its ID, title, signing and IOS, serve it; live reads and the file being read |
+| Game library | Every .rpf, .rvm and .dlf in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built |
+| Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm); live reads and the file being read |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, DI FPGA bitstream, boot on start, reset after loading |
 | Log | Everything undev did |
 
-The sidebar also has **proposed** pages (game library, disc access monitor, network
-hub). They're mockups with sample data, so you can approve or reject
+The sidebar also has **proposed** pages (disc access monitor, network hub). They're mockups with sample data, so you can approve or reject
 the ideas; `--no-mockups` or Settings hides them.
 
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
@@ -60,8 +60,11 @@ undev\
 
 - **Firmware:** undev searches its own folder (and `NDEV-*` folders inside it), then the
   folder above it. `--drivers FOLDER`, `UNDEV_DRIVERS` or Settings point elsewhere.
-- **Games:** `serve game.rpf` looks in the current folder, then `--games FOLDER` /
-  `UNDEV_GAMES` / Settings, then undev's folder. A full path always works.
+- **Games:** one games folder, undev's own folder unless you pick another (Game library →
+  Change folder…, Settings, `--games` or `UNDEV_GAMES`). undev looks through its subfolders
+  too, skipping Nintendo's NDEV package and SDK and the `sys/`, `files/` and `disc/` folders
+  inside unpacked games. `serve game.rpf` finds the disc by name anywhere in there; a full
+  path always works.
 - **SDK:** `REVOLUTION_SDK_ROOT`, or an `*SDK*` folder next to undev.py.
 
 ## Setup
@@ -88,6 +91,7 @@ python undev.py unpack game.rpf FOLDER      editable game folder, plus a .dlf th
 python undev.py pack game.dlf out.rpf       one file from a .dlf set
 python undev.py ndev-info                   what undev reads from the NDEV folder and SDK
 python undev.py console                     the console's debug output (OSReport)
+python undev.py games                       the discs in the games folder and its subfolders
 ```
 
 `build` options: `--id`, `--title`, `--dual-layer`, `--inner`, `--absolute` (.dlf paths

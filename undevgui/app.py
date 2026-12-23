@@ -34,6 +34,10 @@ class State:
         self.phase = "idle"         # idle / waiting / booting / ready / failed / none
         self.serving = None         # Job while the disc drive is emulated
         self.console_active = False # the Debug output page has EXI TO USB open
+        self.library = []           # undevlib.library.scan() entries
+        self.library_info = {}      # path -> details
+        self.library_note = None
+        self.library_scanning = False
         self.info = None            # undevlib.ndevinfo.scan()
         self.fw = None
         self.log_widget = None
@@ -120,17 +124,94 @@ class MainWindow(QMainWindow):
     def make_firmware_store(self):
         return undev.FirmwareStore(self.search_dirs(), self.setting("ndev/di_fpga", "2009"))
 
-    def games_dirs(self):
-        out = [self.setting("paths/games", ""), os.environ.get("UNDEV_GAMES", ""), undev.SCRIPT_DIR, os.getcwd()]
-        seen, res = set(), []
-        for d in out:
-            if d and os.path.isdir(d) and os.path.realpath(d) not in seen:
-                seen.add(os.path.realpath(d)); res.append(d)
-        return res
+    def games_folder(self):
+        """The one folder the game library looks through: Settings, else UNDEV_GAMES, else undev's."""
+        for d in (self.setting("paths/games", ""), os.environ.get("UNDEV_GAMES", "")):
+            if d and os.path.isdir(d):
+                return d
+        return undev.SCRIPT_DIR
+
+    # ---------------------------------------------------------------- game library
+    def rescan_library(self):
+        if self.state.library_scanning:
+            return
+        from undevlib import library
+        folder = self.games_folder()
+        self.state.library_scanning = True
+        self.refresh_pages()
+        background(self, lambda job: library.scan(folder), on_done=self._library_scanned, log=False,
+                   on_fail=lambda e: self._library_scanned(([], "couldn't read %s: %s" % (folder, e.split("\n")[0]))))
+
+    def _library_scanned(self, res):
+        games, note = res
+        self.state.library, self.state.library_note = games, note
+        paths = {g["path"] for g in games}
+        self.state.library_info = {p: i for p, i in self.state.library_info.items() if p in paths}
+        for p in self.pages:
+            if hasattr(p, "library_changed"):
+                p.library_changed()
+        self.refresh_pages()
+        todo = [g for g in games if g["path"] not in self.state.library_info]
+
+        def work(job):
+            from undevlib import library
+            for i, g in enumerate(todo):
+                try:
+                    info = library.details(g)
+                except Exception as e:
+                    info = {"error": str(e)}
+                job.progress.emit(g["path"], info, "")
+        background(self, work, log=False, progress=self._library_detail,
+                   on_done=lambda r: self._library_done(), on_fail=lambda e: self._library_done(e))
+        if not todo:
+            self.state.library_scanning = False
+
+    def _library_detail(self, path, info, _):
+        self.state.library_info[path] = info
+        for p in self.pages:
+            if hasattr(p, "library_updated"):
+                p.library_updated(path)
+
+    def _library_done(self, error=None):
+        self.state.library_scanning = False
+        if error:
+            self.log("[library] " + error)
+        self.log("[library] %d disc(s) in %s" % (len(self.state.library), self.games_folder()))
+        self.refresh_pages()
+
+    def set_games_folder(self, folder):
+        """'' = undev's own folder (the default)."""
+        self.settings.setValue("paths/games", folder or "")
+        self.log("[library] games folder: %s" % self.games_folder())
+        settings = self.pages[self.page_labels.index("Settings")]
+        settings.games.set(folder or "")
+        self.rescan_library()
+
+    def last_served(self):
+        import json
+        try:
+            return json.loads(self.setting("library/last_served", "{}"))
+        except ValueError:
+            return {}
+
+    def mark_served(self, path):
+        import json
+        d = self.last_served()
+        d[os.path.normcase(os.path.abspath(path))] = time.time()
+        self.settings.setValue("library/last_served", json.dumps(d))
+
+    def serve_game(self, path):
+        """Pick `path` on the Disc drive page and serve it if the NDEV is ready."""
+        drive = self.pages[self.page_labels.index("Disc drive")]
+        drive.select_path(path)
+        self.goto("Disc drive")
+        if self.state.ready and not self.state.serving:
+            drive.serve()
 
     # ---------------------------------------------------------------- startup
     def start(self):
         background(self, lambda job: self._scan(), on_done=self._scanned)
+        self.rescan_library()
         if "--no-connect" in self.args or not self.setting("ndev/auto_boot", True, type=bool):
             self.log("Not booting the NDEV on start (click Connect when it's on).")
             self.set_unit("No NDEV connected", "Click Connect once the NDEV is on.", "Connect")

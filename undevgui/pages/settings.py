@@ -1,7 +1,8 @@
 import os
 from PySide6.QtWidgets import QFormLayout, QCheckBox, QComboBox, QHBoxLayout
 from .base import Page
-from ..widgets import Card, PathRow, muted, section
+from ..widgets import Card, PathRow, muted, section, button
+import undev
 
 
 class SettingsPage(Page):
@@ -19,13 +20,16 @@ class SettingsPage(Page):
         self.ndev = PathRow("Automatic: undev's folder, then the folder above it", mode="dir",
                             on_change=lambda v: self._set("paths/ndev", v, rescan=True))
         self.ndev.set(win.setting("paths/ndev", ""))
-        self.games = PathRow("Automatic: undev's folder and UNDEV_GAMES", mode="dir",
-                             on_change=lambda v: self._set("paths/games", v, games=True))
+        self.games = PathRow("undev's folder (default): %s" % undev.SCRIPT_DIR, mode="dir",
+                             on_change=lambda v: self.win.set_games_folder(v))
         self.games.set(win.setting("paths/games", ""))
         f.addRow("NDEV folder", self.ndev)
         f.addRow("", muted("The folder that holds Nintendo's NDEV-20100303 (and optionally the Revolution SDK)."))
-        f.addRow("Games folder", self.games)
-        f.addRow("", muted("Disc images (.rpf, .dlf, .rvm, .iso) and unpacked game folders listed on the Disc drive page."))
+        gh = QHBoxLayout(); gh.addWidget(self.games, 1)
+        gh.addWidget(button("Use undev's folder", fn=lambda: self.win.set_games_folder("")))
+        f.addRow("Games folder", gh)
+        f.addRow("", muted("The game library looks through this folder and its subfolders for .rpf, .rvm and "
+                           ".dlf discs (unpacked games keep their .dlf next to sys/ and files/)."))
         c.lay.addLayout(f)
         self.lay.addWidget(c)
 
@@ -70,12 +74,10 @@ class SettingsPage(Page):
             cb.setToolTip(tip)
         return cb
 
-    def _set(self, key, value, rescan=False, games=False):
+    def _set(self, key, value, rescan=False):
         self.win.settings.setValue(key, value)
         self.win.settings.sync()
         self.win.log("[settings] %s = %s" % (key, value))
         if rescan:
             self.win.state.fw = self.win.make_firmware_store()
             self.win.pages[self.win.page_labels.index("NDEV software")].rescan()
-        if games:
-            self.win.pages[self.win.page_labels.index("Disc drive")].scan_games()

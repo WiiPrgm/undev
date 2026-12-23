@@ -143,9 +143,10 @@ def kv_grid(pairs=()):
 
     def setp(rows):
         while g.count():
-            it = g.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            wdg = g.takeAt(0).widget()
+            if wdg:
+                wdg.setParent(None)              # gone now, not at the next event loop
+                wdg.deleteLater()
         for i, (k, v) in enumerate(rows):
             a = QLabel(k); a.setObjectName("Muted")
             b = QLabel("–" if v in (None, "") else str(v)); b.setWordWrap(True)

@@ -27,9 +27,12 @@ class Job(QThread):
             self.failed.emit(msg)
 
 
-def background(win, fn, on_done=None, on_fail=None, log=True):
-    """Start fn(job) in a thread without a dialog. Returns the Job."""
+def background(win, fn, on_done=None, on_fail=None, log=True, progress=None):
+    """Start fn(job) in a thread without a dialog. Returns the Job.
+    progress: slot for job.progress.emit(a, b, text) from the thread."""
     job = Job(fn)
+    if progress:
+        job.progress.connect(progress)
     if log:
         job.message.connect(win.log)
     if on_done:

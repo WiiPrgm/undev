@@ -278,13 +278,11 @@ class BuildTab(QWidget):
             set_banner(self.result, "Built %s: %s" % (os.path.basename(path), lay.summary()))
             self.serve_it.show()
             self.win.log("[build] wrote " + ", ".join(files))
+            self.win.rescan_library()
         run_job(self.win, "Building %s" % os.path.basename(out), work, done)
 
     def _serve_it(self):
-        self.win.settings.setValue("drive/last", self.built)
-        self.win.goto("Disc drive")
-        drive = self.win.pages[self.win.page_labels.index("Disc drive")]
-        drive.scan_games()
+        self.win.serve_game(self.built)
 
 
 class UnpackTab(QWidget):
@@ -340,6 +338,7 @@ class UnpackTab(QWidget):
             self.result.setText("Unpacked to %s\n%s" % (dst, lay.summary()))
             self.to_build.show()
             self.win.log("[unpack] %s -> %s" % (src, dst))
+            self.win.rescan_library()
         run_job(self.win, "Unpacking %s" % os.path.basename(src), work, done)
 
     def _to_build(self):
@@ -388,4 +387,5 @@ class PackTab(QWidget):
         def done(lay):
             self.result.setText("Wrote %s\n%s" % (dst, lay.summary()))
             self.win.log("[pack] %s -> %s" % (src, dst))
+            self.win.rescan_library()
         run_job(self.win, "Packing %s" % os.path.basename(src), work, done)
