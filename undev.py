@@ -20,6 +20,8 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py                          the window: boots the NDEV, serves discs, builds .dlf/.rpf
   python undev.py init                     boot the NDEV (load USB chip programs and FPGAs)
   python undev.py serve game.rpf --reset   emulate the disc drive (.rpf, .dlf, .rvm, .gcm, .iso)
+      [--swap disc2.rpf] [--real-speed]    while serving: E eject/load, S change disc, P pause,
+                                           R/F/N retry/fatal/no disc errors, T real speed, H help
   python undev.py list | info | reset
   python undev.py inspect game.rpf [--verify]
   python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
@@ -118,6 +120,39 @@ E_MEDIUM_REMOVAL_REQ = 0x0B5A01
 # Drive status byte (first byte of the RequestError reply)
 ST_READY, ST_COVER_OPEN, ST_DISC_CHANGED, ST_NO_DISC, ST_MOTOR_STOPPED, ST_ID_NOT_READ = range(6)
 
+# What each error means, for the log: (name, likely cause). ODEM logs every error it
+# returns to the console by name; these are its names with the spelling fixed.
+E_NAMES = {
+    E_MOTOR_STOPPED: ("motor stopped", "the console stopped the motor, or fatal disc errors are on"),
+    E_DISC_ID_NOT_READ: ("disc ID not read", "a read came before the console read the disc ID"),
+    E_MEDIUM_NOT_PRESENT: ("medium not present", "the cover is open or no disc is loaded"),
+    E_NO_SEEK_COMPLETE: ("no seek complete", None),
+    E_UNRECOVERED_READ: ("unrecovered read error", "retry disc errors are on"),
+    E_TRANSFER_PROTOCOL: ("transfer protocol error", None),
+    E_INVALID_COMMAND: ("invalid command", "a drive command undev doesn't support"),
+    E_AUDIO_BUFFER_NOT_SET: ("audio buffer not set", None),
+    E_LBA_OUT_OF_RANGE: ("logical block address out of range", "it starts past the end of the disc image"),
+    E_INVALID_FIELD: ("invalid field in command", "the command's parameters are malformed"),
+    E_INVALID_AUDIO_CMD: ("invalid audio command", None),
+    E_AUDIO_CFG_PERIOD: ("audio buffer configuration out of permitted period", None),
+    E_END_OF_USER_AREA: ("end of user area", "the read runs past the end of the disc image"),
+    E_MEDIUM_CHANGED: ("medium may have changed", "the cover was closed; the console resets the drive next"),
+    E_MEDIUM_REMOVAL_REQ: ("operator medium removal request", "the cover was opened during a read"),
+}
+DI_OPS = {0x12: "Inquiry", 0xA8: "Read", 0xAB: "Seek", 0xE0: "RequestError", 0xE1: "AudioStream",
+          0xE2: "RequestAudioStatus", 0xE3: "StopMotor", 0xE4: "AudioBufferConfig", 0xD9: "Offset",
+          0xDB: "RequestDiscStatus", 0xDC: "RequestRetryNumber", 0xDD: "SetMaximumRotation",
+          0xDF: "SerMeasControl", 0xDA: "ReadDiscInformation", 0xD2: "StopLaser", 0xA4: "ReportKey",
+          0xAD: "ReadDVDStructure", 0xD0: "ReadDVD", 0xD1: "ReadDVDConfiguration", 0xF0: "TestCommand"}
+
+# ODEM's timings: the cover takes 2 s to open or close, and its transfer-rate emulation
+# makes a read take (seek distance x K_SEEK) + (length x K_RATE) seconds: 3 MiB/s, and
+# about 40 ms per GB of head travel (186 ms across a single-layer disc).
+COVER_SECONDS = 2.0
+K_SEEK = 3.9630747855977815e-11
+K_RATE = 3.178914388020833e-07
+ERROR_MODES = (None, "retry", "fatal")
+
 
 # --------------------------------------------------------------------------
 # Firmware / bitstream images, taken straight out of the user's driver files
@@ -157,7 +192,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.5"
+UNDEV_VERSION = "2026-12-23.6"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1619,8 +1654,26 @@ class DriveEmulator:
         self.img = image
         self.verbose = verbose
         self.state = ST_ID_NOT_READ if loaded else ST_NO_DISC
-        self.cover = 0 if loaded else 1     # value returned by RequestDiscStatus
         self.base = 0                       # set by 0xD9 "Offset"
+        # cover: ODEM's phase (what RequestDiscStatus returns): 0 closed, 1 open, 3 moving
+        self.cover_phase = 0 if loaded else 1
+        self.cover_dir = 0                  # while moving: 0 opening (eject), 1 closing (load)
+        self.cover_t0 = self.cover_dur = 0.0
+        self.cover_time = COVER_SECONDS
+        self._cover_req = False             # set by eject_load(), handled in the drive loop
+        self._swap = None                   # (image, name) to put in once the cover is open
+        self.disc_name = None
+        # test controls (ODEM's Pause, error emulation and transfer-rate emulation)
+        self.paused = False
+        self.error_mode = None              # None, "retry" or "fatal"
+        self.real_speed = False
+        self.head = 0                       # byte offset after the last read (seek distance)
+        self.deadline = None                # when the current read may complete (real speed)
+        self.read_time = 0.0                # seconds spent on reads, and their bytes, for MB/s
+        self.timed_bytes = 0
+        self._t_read = None
+        self.cur = None                     # the command being handled (for the error log)
+        self._err_key, self._err_time, self._err_repeats = None, 0.0, 0
         self.last_error = 0
         self.err = None                     # per-command result (None = untouched)
         self.pending = None                 # [offset, remaining, subcmd] for 0xA8
@@ -1641,7 +1694,7 @@ class DriveEmulator:
         d.di_fifo_enable(True)
         d.ai_fifo_enable(False)
         d.ai_fifo_clear()
-        if self.cover == 1:
+        if self.cover_phase == 1:
             d.control_ex(0, 0x08)       # cover open
         else:
             d.control_ex(0x08, 0)       # cover closed
@@ -1668,9 +1721,142 @@ class DriveEmulator:
         d.ai_fifo_enable(True)
         d.control_ex(0x06, 0x80)
 
+    # controls, callable from any thread ------------------------------------
+    @property
+    def cover(self):
+        return self.cover_phase
+
+    def cover_status(self):
+        return {0: "closed", 1: "open"}.get(self.cover_phase, "closing" if self.cover_dir else "opening")
+
+    def eject_load(self):
+        """ODEM's Eject/Load button: open the cover if it's closed, close it if it's open."""
+        self._cover_req = True
+
+    def swap(self, image, name=None):
+        """Change discs: open the cover, put `image` in, close it again."""
+        self._swap = (image, name or "another disc")
+
+    def set_paused(self, on):
+        if bool(on) != self.paused:
+            self.paused = bool(on)
+            self.out("reads paused: the console waits for disc data" if on else "reads resumed")
+
+    def set_error_mode(self, mode):
+        if mode not in ERROR_MODES:
+            raise ValueError("error mode must be one of %s" % (ERROR_MODES,))
+        if mode != self.error_mode:
+            self.error_mode = mode
+            self.out({None: "disc errors off",
+                      "retry": "disc errors on (retry): every read fails with 'unrecovered read error'",
+                      "fatal": "disc errors on (fatal): reads and seeks fail with 'motor stopped'"}[mode])
+
+    def set_real_speed(self, on):
+        if bool(on) != self.real_speed:
+            self.real_speed = bool(on)
+            self.out("real drive speed on: 3 MiB/s plus seek time" if on else "real drive speed off")
+
+    @property
+    def read_speed(self):
+        """Average bytes per second while reading (None before the first read finishes)."""
+        return self.timed_bytes / self.read_time if self.read_time > 0 else None
+
+    # cover state machine (ODEM's, run every loop) ---------------------------
+    def _cover_move(self, closing, now):
+        self.cover_phase, self.cover_dir = 3, 1 if closing else 0
+        self.cover_t0, self.cover_dur = now, self.cover_time
+
+    def cover_tick(self):
+        now = time.monotonic()
+        req, self._cover_req = self._cover_req, False
+        if self._swap is not None:
+            if self.cover_phase == 1:
+                self.img, self.disc_name = self._swap
+                self._swap = None
+                self.head = 0
+                self.out("disc changed to %s" % self.disc_name)
+                req = True                          # and close the cover again
+            elif not req and (self.cover_phase == 0 or self.cover_dir == 1):
+                req = True                          # open it (or turn round while closing)
+        d = self.di
+        if self.state not in (ST_COVER_OPEN, ST_NO_DISC):
+            if req:
+                self.state = ST_COVER_OPEN
+                self._cover_move(False, now)
+                d.control_ex(0, 0x18)
+                self.out("cover opening (eject)")
+        elif self.state == ST_NO_DISC:
+            if req:
+                self.state = ST_COVER_OPEN
+                self._cover_move(True, now)
+                d.control_ex(0, 0x18)
+                self.out("cover closing (load)")
+        elif self.cover_phase == 1:
+            if req:
+                self._cover_move(True, now)
+                self.out("cover closing (load)")
+        elif self.cover_phase == 3:
+            elapsed = now - self.cover_t0
+            if elapsed >= self.cover_dur:
+                if self.cover_dir:
+                    self.state, self.cover_phase = ST_DISC_CHANGED, 0
+                    d.control_ex(0x18, 0)
+                    self.out("cover closed: the console sees the disc change and resets the drive")
+                else:
+                    self.cover_phase = 1
+                    d.control_ex(0x10, 0)
+                    self.out("cover open")
+            elif req:
+                self.cover_dir ^= 1
+                self.cover_t0, self.cover_dur = now, self.cover_time - elapsed
+                self.out("cover %s instead" % ("closing" if self.cover_dir else "opening"))
+        if self._err_repeats and now - self._err_time > 5:
+            self._flush_errors()
+
+    # errors, by name -----------------------------------------------------
+    def _cmd_text(self):
+        c = self.cur
+        if not c:
+            return ""
+        op = DI_OPS.get(c[0], "command %02X" % c[0])
+        if c[0] == 0xA8:
+            return "%s at %#x, %#x bytes" % (op, (self.be32(c[4:8]) << 2) + self.base, self.be32(c[8:12]))
+        if c[0] == 0xAB:
+            return "%s to %#x" % (op, (self.be32(c[4:8]) << 2) + self.base)
+        return op
+
+    def report_error(self, code):
+        """Log a drive error by name, once per run of identical errors."""
+        now = time.monotonic()
+        key = (code, self.cur[0] if self.cur else None)
+        if key == self._err_key and now - self._err_time < 5:
+            self._err_repeats += 1
+            self._err_time = now
+            return
+        self._flush_errors()
+        name, why = E_NAMES.get(code, ("unknown error", None))
+        what = self._cmd_text()
+        self.out("drive error %06X%s: %s%s" % (code, " (%s)" % what if what else "", name,
+                                                ": " + why if why else ""))
+        self._err_key, self._err_time = key, now
+
+    def _flush_errors(self):
+        if self._err_repeats:
+            self.out("  (the same error %d more time%s)" % (self._err_repeats, "s" if self._err_repeats > 1 else ""))
+        self._err_repeats = 0
+        self._err_key = None
+
+    def _wait_until(self, deadline):
+        while self.running:
+            left = deadline - time.perf_counter()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.05))
+
     def poll_once(self):
         """One iteration of ODEM's loop. Returns True if something happened."""
         d = self.di
+        self.cover_tick()
         cmd, regs = d.snapshot()
         st, fifo = regs[DI_STATUS // 2], regs[DI_FIFO_CTL // 2]
         busy = True
@@ -1688,7 +1874,9 @@ class DriveEmulator:
             d.ack_status(0x40)
             self.on_di_reset()
         elif self.pending is not None:
-            if fifo & 0x40:
+            if self.paused:
+                busy = False                # ODEM's Pause: hold the data until it's released
+            elif fifo & 0x40:
                 self.pump()
         elif not st & 0x80:
             d.ack_status(0x80)
@@ -1697,20 +1885,29 @@ class DriveEmulator:
             busy = False
         if self.err is not None:
             if self.err:
-                self.log("  -> error %06X" % self.err)
+                self.report_error(self.err)
                 d.control_ex(0, 0x04)       # assert ERROR
                 d.control_ex(0, 0x80)       # end the command
             self.last_error = self.err
             self.err = None
         return busy
 
-    def run(self):
+    def run(self, on_tick=None):
+        """Serve until self.running is cleared. on_tick() is called about 10 times a second
+        (the command line reads its keys there)."""
         idle_since = time.time()
-        while self.running:
-            if self.poll_once():
-                idle_since = time.time()
-            elif time.time() - idle_since > 0.2:
-                time.sleep(0.02)
+        next_tick = 0.0
+        try:
+            while self.running:
+                if self.poll_once():
+                    idle_since = time.time()
+                elif time.time() - idle_since > 0.2:
+                    time.sleep(0.02)
+                if on_tick and time.monotonic() >= next_tick:
+                    on_tick()
+                    next_tick = time.monotonic() + 0.1
+        finally:
+            self._flush_errors()
 
     # helpers ---------------------------------------------------------------
     def reply(self, data):
@@ -1724,8 +1921,24 @@ class DriveEmulator:
     # data pump for 0xA8 ------------------------------------------------------
     def pump(self):
         off, rem, sub = self.pending
+        # ODEM checks these before each block it fetches (and stops the transfer)
+        e = (E_MEDIUM_REMOVAL_REQ if self.state == ST_COVER_OPEN else
+             E_MOTOR_STOPPED if self.state == ST_MOTOR_STOPPED else
+             E_UNRECOVERED_READ if self.error_mode == "retry" else
+             E_MOTOR_STOPPED if self.error_mode == "fatal" else None)
+        if e:
+            self.err = e
+            self.pending = self.deadline = self._t_read = None
+            return
         chunk = min(rem, 0x8000 - (off & 0x7FFF))
         data, ok = self.img.read(off, chunk)
+        if ok and rem == chunk and self.deadline is not None:
+            # real drive speed: hold the last 4 bytes until the read is due to finish
+            if len(data) >= 8:
+                self.reply(data[:-4])
+                data = data[-4:]
+            self._wait_until(self.deadline)
+        self.deadline = None if rem == chunk or not ok else self.deadline
         self.reply(data)
         off += chunk
         rem -= chunk
@@ -1736,6 +1949,10 @@ class DriveEmulator:
             self.pending = [off, rem, sub]
             return
         self.pending = None
+        if self._t_read is not None:
+            self.read_time += time.perf_counter() - self._t_read
+            self.timed_bytes += self._t_bytes
+            self._t_read = None
         if self.err in (None, 0) and self.last_error == 0:
             if sub == 1:
                 self.state = ST_READY
@@ -1747,6 +1964,7 @@ class DriveEmulator:
     def dispatch(self, c):
         self.di.control_ex(0x04, 0)         # de-assert ERROR for the new command
         op = c[0]
+        self.cur = bytes(c)
         self.log("DICMD " + " ".join("%02X" % b for b in c))
         h = {0x12: self.c_inquiry, 0xA8: self.c_read, 0xAB: self.c_seek,
              0xE0: self.c_request_error, 0xE1: self.c_audio_stream,
@@ -1783,6 +2001,9 @@ class DriveEmulator:
         if length == 0 or c[1] or c[2] or (c[3] & 0x3F):
             self.err = E_INVALID_FIELD
             return
+        if self.error_mode == "fatal":     # ODEM checks this before the drive state
+            self.err = E_MOTOR_STOPPED
+            return
         if self.state != ST_READY and not (self.state == ST_ID_NOT_READ and sub == 1):
             self.err = self.state_error()
             return
@@ -1791,6 +2012,10 @@ class DriveEmulator:
             return
         self.log("  read %010X len %X sub %d" % (off, length, sub))
         self.err = 0
+        if self.real_speed:
+            self.deadline = time.perf_counter() + abs(off - self.head) * K_SEEK + length * K_RATE
+        self.head = off + length
+        self._t_read, self._t_bytes = time.perf_counter(), length
         self.pending = [off, length, sub]
         self.reads += 1
         self.bytes_read += length
@@ -1800,6 +2025,9 @@ class DriveEmulator:
         if any(c[1:4]):
             self.err = E_INVALID_FIELD
             return
+        if self.error_mode == "fatal":
+            self.err = E_MOTOR_STOPPED
+            return
         if self.state != ST_READY:
             self.err = self.state_error()
             return
@@ -1808,6 +2036,9 @@ class DriveEmulator:
             self.err = E_LBA_OUT_OF_RANGE
             return
         self.err = 0
+        if self.real_speed:                # the head moves before the drive answers
+            self._wait_until(time.perf_counter() + abs(off - self.head) * K_SEEK)
+        self.head = off
         self.reply(b"\x00" * 4)
 
     def c_request_error(self, c):
@@ -2056,12 +2287,97 @@ def cmd_inspect(args, fw):
             print("  verify: all %d files in the FST are covered by table entries" % nfiles)
 
 
+SERVE_KEYS = ("keys: E eject/load  S change disc  P pause reads  R retry errors  F fatal errors  "
+              "N errors off  T real drive speed  H help  Ctrl+C stop")
+
+
+class _Keys:
+    """Single key presses from the console window, without Enter. Does nothing when the
+    input isn't a terminal (piped, or run from another program)."""
+
+    def __init__(self):
+        self.ok, self.old = False, None
+        try:
+            if not sys.stdin.isatty():
+                return
+            if os.name == "nt":
+                import msvcrt
+                self.ms = msvcrt
+            else:
+                import termios, tty
+                self.fd = sys.stdin.fileno()
+                self.old = termios.tcgetattr(self.fd)
+                tty.setcbreak(self.fd)
+            self.ok = True
+        except Exception:
+            self.ok = False
+
+    def get(self):
+        if not self.ok:
+            return None
+        if os.name == "nt":
+            if not self.ms.kbhit():
+                return None
+            c = self.ms.getwch()
+            if c in ("\x00", "\xe0"):          # arrow and function keys come as two
+                self.ms.getwch()
+                return None
+            return c.lower()
+        import select
+        if select.select([sys.stdin], [], [], 0)[0]:
+            return sys.stdin.read(1).lower()
+        return None
+
+    def close(self):
+        if self.old is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+            self.old = None
+
+
+def serve_key(emu, key, discs, at):
+    """What a key does while serving. discs: [(path, image)]; at: [index of the disc in]."""
+    if key == "e":
+        emu.eject_load()
+    elif key == "s":
+        if len(discs) < 2:
+            print("only one disc: add others with --swap FILE")
+        else:
+            at[0] = (at[0] + 1) % len(discs)
+            path, img = discs[at[0]]
+            emu.swap(img, os.path.basename(path))
+    elif key == "p":
+        emu.set_paused(not emu.paused)
+    elif key == "r":
+        emu.set_error_mode(None if emu.error_mode == "retry" else "retry")
+    elif key == "f":
+        emu.set_error_mode(None if emu.error_mode == "fatal" else "fatal")
+    elif key == "n":
+        emu.set_error_mode(None)
+    elif key == "t":
+        emu.set_real_speed(not emu.real_speed)
+    elif key in ("h", "?"):
+        sp = emu.read_speed
+        print(SERVE_KEYS)
+        print("now: cover %s, %s, disc errors %s, real speed %s%s" % (
+            emu.cover_status(), "paused" if emu.paused else "not paused", emu.error_mode or "off",
+            "on" if emu.real_speed else "off", ", reading at %.1f MB/s" % (sp / 1e6) if sp else ""))
+
+
 def cmd_serve(args, fw):
     from undevlib.discbuild import image_info
-    if image_info(args.image).get("retail"):
-        sys.exit("%s is retail-signed: the NDEV can't boot it as it is.\n"
-                 "Rebuild it as a dev disc first (nothing is re-signed):\n  python undev.py convert \"%s\""
-                 % (os.path.basename(args.image), args.image))
+    for name in [args.image] + args.swap:
+        if image_info(find_game(name, args.games)).get("retail"):
+            sys.exit("%s is retail-signed: the NDEV can't boot it as it is.\n"
+                     "Rebuild it as a dev disc first (nothing is re-signed):\n  python undev.py convert \"%s\""
+                     % (os.path.basename(name), name))
+    discs = []
+    for name in args.swap:
+        p = find_game(name, args.games)
+        try:
+            discs.append((p, open_image(p, header=args.header, disc_size=args.disc_size)))
+        except (OSError, RpfError) as e:
+            sys.exit("cannot open %s: %s" % (p, e))
     di = pick(PID_DI, args.serial)
     if di is None:
         sys.exit("no initialised DI device found (run 'init' first)")
@@ -2073,6 +2389,9 @@ def cmd_serve(args, fw):
         print(line)
     di.open()
     emu = DriveEmulator(di, img, loaded=True, verbose=args.verbose)
+    emu.disc_name = os.path.basename(args.image)
+    emu.real_speed = args.real_speed
+    discs.insert(0, (args.image, img))
     emu.start()
     if args.reset:
         exi = pick(PID_EXI, args.serial, exi_type=2)
@@ -2083,14 +2402,19 @@ def cmd_serve(args, fw):
             exi.reset_cpu()
             exi.close()
             print("NDEV reset - console should now boot from the emulated disc")
+    keys = _Keys()
+    if keys.ok:
+        print(SERVE_KEYS)
+    at = [0]
     try:
-        emu.run()
+        emu.run(on_tick=lambda: serve_key(emu, keys.get(), discs, at) if keys.ok else None)
     except KeyboardInterrupt:
         print("stopped")
     except _usb().core.USBError as e:
         sys.exit("NDEV disconnected (powered off or USB cable unplugged): stopped serving.\n"
                  "(USB error: %s)  After powering it back on, run 'init' again." % e.strerror)
     finally:
+        keys.close()
         try:
             di.close()
         except Exception:
@@ -2477,6 +2801,10 @@ def main():
     s.add_argument("--disc-size", type=lambda v: int(v, 0),
                    help="report this disc size (zero-fill past end of file)")
     s.add_argument("--reset", action="store_true", help="pulse NDEV reset after loading")
+    s.add_argument("--swap", action="append", metavar="IMAGE", default=[],
+                   help="another disc to change to with the S key (repeat for more; two-disc games)")
+    s.add_argument("--real-speed", action="store_true",
+                   help="serve at a real drive's speed (3 MiB/s plus seek time, like ODEM)")
     s.add_argument("-v", "--verbose", action="store_true")
     i = sub.add_parser("inspect", help="describe a disc source without touching the NDEV")
     i.add_argument("image")

@@ -71,7 +71,7 @@ def reset_console(log):
     log("[reset] console reset pulsed")
 
 
-def serve(job, path, reset_after, verbose):
+def serve(job, path, reset_after, verbose, real_speed=False):
     """Emulate the disc drive until job.emu.running is cleared."""
     img = undev.open_image(path)
     for line in img.describe():
@@ -82,6 +82,8 @@ def serve(job, path, reset_after, verbose):
     di.open()
     try:
         emu = undev.DriveEmulator(di, img, loaded=True, verbose=verbose, out=job.log)
+        emu.disc_name = os.path.basename(path)
+        emu.real_speed = real_speed
         job.emu = emu
         emu.start()
         if job.cancel:

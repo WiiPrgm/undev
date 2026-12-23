@@ -182,9 +182,136 @@ def main():
     assert emu.last_error == nt.E_LBA_OUT_OF_RANGE
     assert not fake.regs[nt.DI_CONTROL] & 0x04, "ERROR line should be asserted (bit2 low)"
 
+    test_drive_controls(tmp.name, disc)
     os.unlink(tmp.name)
     test_rpf()
     print("\nall mock checks passed")
+
+
+def cmd(op, off=0, length=0x20, sub=0):
+    return bytes([op, 0, 0, sub]) + struct.pack(">II", off >> 2, length)
+
+
+def test_drive_controls(path, disc):
+    """ODEM's controls: eject/load, disc swap, error emulation, pause, real speed, error names."""
+    import time
+    lines = []
+    fake = FakeDIBridge()
+    di = nt.DIBridge(fake)
+    di.open()
+    emu = nt.DriveEmulator(di, nt.DiscImage(path), loaded=True, out=lines.append)
+    emu.cover_time = 0.05
+    emu.start()
+
+    def boot():
+        fake.console_reset(); run_until_idle(emu)
+        fake.console_command(cmd(0xA8, 0, 0x20, 0x40)); run_until_idle(emu)
+        return fake.take(32)
+
+    def status():
+        fake.console_command(bytes.fromhex("DB000000" "00000000" "00000000")); run_until_idle(emu)
+        return struct.unpack(">I", fake.take(4))[0]
+
+    def wait_cover():
+        end = time.monotonic() + 2
+        while emu.cover_phase == 3 and time.monotonic() < end:
+            time.sleep(0.01); emu.poll_once()
+
+    def bits():
+        return fake.regs[nt.DI_CONTROL] & 0x18
+
+    assert boot()[:6] == b"RABAZZ" and emu.state == nt.ST_READY
+    assert bits() == 0x18 and status() == 0, "closed: cover and eject lines high, status 0"
+
+    # eject: cover lines drop, reads fail with "medium not present", status 3 then 1
+    emu.eject_load(); emu.poll_once()
+    assert emu.state == nt.ST_COVER_OPEN and emu.cover_status() == "opening" and bits() == 0
+    assert status() == 3, "moving: status 3"
+    fake.console_command(cmd(0xA8, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == nt.E_MEDIUM_NOT_PRESENT
+    wait_cover()
+    assert emu.cover_status() == "open" and bits() == 0x10 and status() == 1, "open: eject line back up"
+    print("eject: cover opens in %.2f s, reads fail with medium not present" % emu.cover_time)
+
+    # load: "medium may have changed" until the console resets the drive
+    emu.eject_load(); emu.poll_once()
+    assert emu.cover_status() == "closing"
+    wait_cover()
+    assert emu.state == nt.ST_DISC_CHANGED and bits() == 0x18 and status() == 0
+    fake.console_command(cmd(0xA8, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == nt.E_MEDIUM_CHANGED
+    assert boot()[:6] == b"RABAZZ" and emu.state == nt.ST_READY
+    print("load: medium may have changed, then reset + disc ID -> ready")
+
+    # turning round half way: eject, then load before it's open
+    emu.eject_load(); emu.poll_once(); time.sleep(0.02)
+    emu.eject_load(); emu.poll_once()
+    assert emu.cover_status() == "closing" and emu.cover_dur < emu.cover_time
+    wait_cover(); boot()
+    assert emu.state == nt.ST_READY
+
+    # eject during a read: the transfer stops with "operator medium removal request"
+    fake.console_command(cmd(0xA8, 0x8000, 0x18000)); emu.poll_once()       # dispatch only
+    assert emu.pending is not None
+    emu.eject_load(); run_until_idle(emu)
+    assert emu.last_error == nt.E_MEDIUM_REMOVAL_REQ and emu.pending is None
+    wait_cover(); emu.eject_load(); emu.poll_once(); wait_cover(); fake.take(0x18000); boot()
+    print("eject mid-read: operator medium removal request")
+
+    # swap discs: opens, changes the image, closes; the console then reads the new ID
+    other = bytearray(disc); other[0:6] = b"RXYZ01"
+    tmp2 = tempfile.NamedTemporaryFile(delete=False, suffix=".iso"); tmp2.write(other); tmp2.close()
+    emu.swap(nt.DiscImage(tmp2.name), "disc 2"); emu.poll_once(); wait_cover()
+    emu.poll_once(); wait_cover()
+    assert emu.state == nt.ST_DISC_CHANGED and boot()[:6] == b"RXYZ01"
+    os.unlink(tmp2.name)
+    print("swap: new disc's ID after the cover closes")
+
+    # disc error emulation
+    emu.set_error_mode("retry")
+    fake.console_command(cmd(0xA8, 0x8000, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == nt.E_UNRECOVERED_READ and not fake.take(0x8000)
+    emu.set_error_mode("fatal")
+    fake.console_command(cmd(0xA8, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == nt.E_MOTOR_STOPPED
+    fake.console_command(cmd(0xAB, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == nt.E_MOTOR_STOPPED
+    emu.set_error_mode(None)
+    fake.console_command(cmd(0xA8, 0x8000)); run_until_idle(emu)
+    assert emu.last_error == 0 and fake.take(0x20) == bytes(disc[0x8000:0x8020])
+    print("disc errors: retry -> unrecovered read error, fatal -> motor stopped (reads and seeks)")
+
+    # pause: the data waits until it's released
+    emu.set_paused(True)
+    fake.console_command(cmd(0xA8, 0x8000, 0x8000)); run_until_idle(emu)
+    assert emu.pending is not None and not fake.fifo, "paused: no data yet"
+    emu.set_paused(False); run_until_idle(emu)
+    assert fake.take(0x8000) == bytes(disc[0x8000:0x10000])
+    print("pause: data held until released")
+
+    # real drive speed: 3 MiB/s plus seek time
+    emu.set_real_speed(True)
+    emu.head = 0x30000000                                   # far away: a long seek
+    t = time.perf_counter()
+    fake.console_command(cmd(0xA8, 0x8000, 0x10000)); run_until_idle(emu)
+    took = time.perf_counter() - t
+    want = (0x30000000 - 0x8000) * nt.K_SEEK + 0x10000 * nt.K_RATE
+    assert fake.take(0x10000) == bytes(disc[0x8000:0x18000]) and took >= want * 0.95, (took, want)
+    emu.set_real_speed(False)
+    print("real speed: 64 KiB after a 768 MB seek took %.1f ms (expected %.1f)" % (took * 1000, want * 1000))
+    assert emu.read_speed and emu.read_speed > 0
+
+    # named errors, with repeats collapsed
+    del lines[:]
+    for _ in range(5):
+        fake.console_command(cmd(0xA8, 0x100000)); run_until_idle(emu)
+    fake.console_command(cmd(0xA8, 0x8000, 0x20, 0x3F)); run_until_idle(emu)    # invalid field
+    errs = [l for l in lines if "drive error" in l or "same error" in l]
+    assert errs[0].startswith("drive error 052100 (Read at 0x100000, 0x20 bytes): logical block address out of range"), errs
+    assert errs[1] == "  (the same error 4 more times)" and errs[2].startswith("drive error 052400"), errs
+    print("error log:", errs[0])
+    print("drive control checks passed")
+
 
 
 # --------------------------------------------------------------------------

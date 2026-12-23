@@ -22,7 +22,7 @@ sidebar does the same later.
 | --- | --- |
 | NDEV | The three USB chips, both FPGAs, serial number, hardware revision; Boot, Reload FPGAs, Reset console |
 | Game library | Every .rpf, .rvm, .dlf and Wii .iso/.wbfs in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
-| Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads and the file being read |
+| Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads, read speed and the file being read; drive controls: eject/load, change disc, disc errors, pause, real drive speed (see below) |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
@@ -87,6 +87,8 @@ undev\
 ```
 python undev.py init                        boot the NDEV
 python undev.py serve game.rpf --reset      emulate the disc drive (.rpf .dlf .rvm .gcm .iso .wbfs)
+    [--swap disc2.rpf] [--real-speed]       keys while serving: E eject/load, S change disc, P pause,
+                                            R/F/N retry/fatal/no disc errors, T real speed, H help
 python undev.py list | info | reset
 python undev.py inspect game.rpf --verify
 python undev.py build FOLDER out.rpf        make a disc from sys/ + files/ (or out.dlf)
@@ -163,6 +165,28 @@ Filesystem, Extract Entire Disc) into the games folder; the library then lists i
 game folder ready to build. Other formats (.rvz, .wia, .ciso): convert them to .iso in
 Dolphin first.
 
+## Drive controls
+
+For testing how a game handles the disc, the Disc drive page (and keys in `serve`) do
+what Nintendo's ODEM does, with its timings and error codes. Every drive error undev
+returns to the console is logged by name, e.g. `drive error 052100 (Read at 0x1F0000000,
+0x8000 bytes): logical block address out of range`, with repeats collapsed.
+
+- **Eject / Load**: the cover takes 2 seconds to open or close. While it's open, reads
+  fail with *medium not present*; ejecting during a read stops it with *operator medium
+  removal request*. After it closes, reads fail with *medium may have changed* until the
+  console resets the drive and reads the disc ID again, as a real drive behaves.
+- **Change disc**: ejects, puts another disc in and closes the cover (two-disc games,
+  wrong-disc screens). On the command line, list the other discs with `--swap` and press S.
+- **Disc errors**: *Retry* fails every read with *unrecovered read error* (the kind a
+  game retries); *Fatal* fails reads and seeks with *motor stopped* (the "can't read the
+  disc" error). Off again when serving stops.
+- **Pause reads**: the console's reads wait until it's switched off (a stalled drive).
+- **Real drive speed**: reads take as long as on a real drive: 3 MiB/s plus seek time
+  (about 40 ms per GB the head travels, 186 ms across a single-layer disc), ODEM's
+  transfer-rate model. It only slows undev down if undev is faster than that: the Data
+  sent tile shows undev's own read speed.
+
 ## Debug output (experimental)
 
 How a dev console prints, from Nintendo's SDK (`euart.a`, `uterm`):
@@ -201,7 +225,8 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
 
 ## Tests
 
-`python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge.
+`python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge,
+including eject/load, disc changes, disc errors, pause and real drive speed.
 `python3 test_discbuild.py` builds, packs, unpacks and reads discs made from synthetic
 data. `python3 test_retail.py` turns that game into a fake retail disc (made-up key,
 encrypted partition, as an .iso and a split .wbfs) and checks that converting it gives the

@@ -1,6 +1,6 @@
 import bisect, os
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QHBoxLayout, QComboBox, QCheckBox, QFileDialog, QGridLayout, QLabel
+from PySide6.QtWidgets import QHBoxLayout, QComboBox, QCheckBox, QFileDialog, QGridLayout, QLabel, QMenu
 from .base import Page
 from ..widgets import Card, StatTile, banner, button, muted, section, kv_grid, set_banner, human
 from ..jobs import background
@@ -52,16 +52,34 @@ class DrivePage(Page):
         self.t_bytes, self.t_last = StatTile("Data sent"), StatTile("Last read")
         right.addWidget(self.t_state, 0, 0); right.addWidget(self.t_reads, 0, 1)
         right.addWidget(self.t_bytes, 1, 0); right.addWidget(self.t_last, 1, 1)
-        mock = Card(pad=16, spacing=8)
-        h = QHBoxLayout(); h.addWidget(section("Cover and disc swap")); tag = QLabel("MOCKUP"); tag.setObjectName("MockTag")
-        h.addWidget(tag); h.addStretch(1); mock.lay.addLayout(h)
-        mock.lay.addWidget(muted("Proposed: open and close the drive cover and swap the image while the game "
-                                 "runs, to test disc-change handling and two-disc games (.mdf)."))
-        mh = QHBoxLayout()
-        for t in ("Open cover", "Close cover", "Swap disc…"):
-            b = button(t); b.setEnabled(False); mh.addWidget(b)
-        mock.lay.addLayout(mh)
-        right.addWidget(mock, 2, 0, 1, 2)
+        ctl = Card(pad=16, spacing=10)
+        ctl.lay.addWidget(section("Drive controls"))
+        cr = QHBoxLayout()
+        self.cover_lbl = QLabel("Cover: –")
+        self.eject_btn = button("Eject", fn=self.eject_load,
+                                tip="Open or close the drive cover (2 seconds each way, like ODEM)")
+        self.swap_btn = button("Change disc…", fn=self.swap_menu,
+                               tip="Open the cover, put another disc in and close it (two-disc games)")
+        cr.addWidget(self.cover_lbl, 1); cr.addWidget(self.eject_btn); cr.addWidget(self.swap_btn)
+        ctl.lay.addLayout(cr)
+        er = QHBoxLayout()
+        er.addWidget(QLabel("Disc errors"))
+        self.err_combo = QComboBox()
+        self.err_combo.addItems(["Off", "Retry: every read fails (unrecovered read error)",
+                                 "Fatal: reads and seeks fail (motor stopped)"])
+        self.err_combo.currentIndexChanged.connect(self._err_changed)
+        er.addWidget(self.err_combo, 1)
+        ctl.lay.addLayout(er)
+        self.pause_cb = QCheckBox("Pause reads (the console waits for disc data)")
+        self.pause_cb.toggled.connect(self._pause_changed)
+        self.speed_cb = QCheckBox("Real drive speed: 3 MiB/s plus seek time")
+        self.speed_cb.setChecked(win.setting("drive/real_speed", False, type=bool))
+        self.speed_cb.toggled.connect(self._speed_changed)
+        ctl.lay.addWidget(self.pause_cb); ctl.lay.addWidget(self.speed_cb)
+        ctl.lay.addWidget(muted("For testing how a game handles the disc, like ODEM's Eject, error emulation, "
+                                "Pause and transfer-rate emulation. Disc errors and pause switch off when "
+                                "serving stops."))
+        right.addWidget(ctl, 2, 0, 1, 2)
         right.setRowStretch(3, 1)
         row.addLayout(right, 2)
         self.lay.addLayout(row, 1)
@@ -180,9 +198,9 @@ class DrivePage(Page):
             return
         self.win.settings.setValue("drive/last", p)
         self.win.mark_served(p)
-        reset, verbose = self.reset_cb.isChecked(), self.verbose_cb.isChecked()
+        reset, verbose, speed = self.reset_cb.isChecked(), self.verbose_cb.isChecked(), self.speed_cb.isChecked()
         self.win.log("[drive] serving %s" % p)
-        job = background(self.win, lambda j: controller.serve(j, p, reset, verbose),
+        job = background(self.win, lambda j: controller.serve(j, p, reset, verbose, speed),
                          on_done=lambda r: self._stopped(None), on_fail=lambda e: self._stopped(e))
         self.state.serving = job
         self.serving_path = p
@@ -196,9 +214,84 @@ class DrivePage(Page):
             if getattr(job, "emu", None):
                 job.emu.running = False
 
+    # -------------------------------------------------------------- drive controls
+    def _emu(self):
+        job = self.state.serving
+        return getattr(job, "emu", None) if job else None
+
+    def eject_load(self):
+        emu = self._emu()
+        if emu:
+            emu.eject_load()
+            QTimer.singleShot(150, self._tick)
+
+    def swap_menu(self):
+        if not self._emu():
+            return
+        m = QMenu(self)
+        cur = os.path.normcase(getattr(self, "serving_path", ""))
+        for g in self.state.library:
+            info = self.state.library_info.get(g["path"]) or {}
+            if g["kind"] == "folder" or info.get("retail") or os.path.normcase(g["path"]) == cur:
+                continue
+            a = m.addAction("%s  ·  %s" % (info.get("title") or os.path.basename(g["path"]), g["rel"]))
+            a.triggered.connect(lambda _=False, p=g["path"]: self.swap_to(p))
+        if m.actions():
+            m.addSeparator()
+        m.addAction("Other file…").triggered.connect(lambda _=False: self._swap_browse())
+        m.exec(self.swap_btn.mapToGlobal(self.swap_btn.rect().bottomLeft()))
+
+    def _swap_browse(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Change to which disc?", self.win.games_folder(), FILTER)
+        if p:
+            self.swap_to(os.path.normpath(p))
+
+    def swap_to(self, p):
+        emu = self._emu()
+        if not emu:
+            return
+        from undevlib.discbuild import image_info
+        if image_info(p).get("retail"):
+            return self.win.alert("Disc drive", "%s is retail-signed. Convert it to a dev disc first "
+                                                "(Game library → Convert…)." % os.path.basename(p))
+        try:
+            img = undev.open_image(p)
+        except Exception as e:
+            return self.win.alert("Disc drive", "Can't open %s: %s" % (os.path.basename(p), e))
+        emu.swap(img, os.path.basename(p))
+        self.win.log("[drive] changing disc to %s" % p)
+        self.serving_path = p
+        self.win.mark_served(p)
+        self.select_path(p)
+        self.refresh()
+
+    def _err_changed(self, i):
+        emu = self._emu()
+        if emu:
+            emu.set_error_mode(undev.ERROR_MODES[i])
+
+    def _pause_changed(self, on):
+        emu = self._emu()
+        if emu:
+            emu.set_paused(on)
+
+    def _speed_changed(self, on):
+        self.win.settings.setValue("drive/real_speed", on)
+        emu = self._emu()
+        if emu:
+            emu.set_real_speed(on)
+
+    def _reset_controls(self):
+        for w, fn in ((self.err_combo, lambda: self.err_combo.setCurrentIndex(0)),
+                      (self.pause_cb, lambda: self.pause_cb.setChecked(False))):
+            w.blockSignals(True); fn(); w.blockSignals(False)
+        self.cover_lbl.setText("Cover: –")
+        self.eject_btn.setText("Eject")
+
     def _stopped(self, error):
         self.timer.stop()
         self.state.serving = None
+        self._reset_controls()
         if error:
             self.win.log("[drive] stopped: " + error)
             set_banner(self.banner, "Stopped: " + error.split("\n")[0], warn=True)
@@ -213,7 +306,13 @@ class DrivePage(Page):
         if not emu:
             return
         self.t_reads.set("{:,}".format(emu.reads), "0xA8 reads served")
-        self.t_bytes.set(human(emu.bytes_read), "since the disc was loaded")
+        sp = emu.read_speed
+        self.t_bytes.set(human(emu.bytes_read), "%s/s while reading" % human(sp) if sp else "since the disc was loaded")
+        st = emu.cover_status()
+        self.cover_lbl.setText("Cover: " + {"opening": "opening…", "closing": "closing…"}.get(st, st))
+        self.eject_btn.setText("Load" if st in ("open", "opening") else "Eject")
+        self.t_state.set("Serving", "%s · cover %s%s" % (emu.disc_name or os.path.basename(getattr(self, "serving_path", "")),
+                                                        st, " · paused" if emu.paused else ""), "ok")
         if emu.last_read:
             off, ln = emu.last_read
             name = self._file_at(off)
@@ -237,6 +336,8 @@ class DrivePage(Page):
         self.stop_btn.setEnabled(serving)
         for wdg in (self.combo, self.browse_btn, self.rescan_btn):
             wdg.setEnabled(not serving)
+        for wdg in (self.eject_btn, self.swap_btn, self.err_combo, self.pause_cb):
+            wdg.setEnabled(serving)
         if serving:
             self.t_state.set("Serving", os.path.basename(getattr(self, "serving_path", "")), "ok")
             set_banner(self.banner, "Serving %s. Turn on or reset the console to boot it." %
