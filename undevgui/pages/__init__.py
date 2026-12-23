@@ -1,6 +1,6 @@
 from .ndev import NdevPage
 from .drive import DrivePage
-from .make import MakePage
+from .discs import MakePage
 from .software import SoftwarePage
 from .settings import SettingsPage
 from .log import LogPage
