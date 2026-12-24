@@ -28,7 +28,7 @@ sidebar does the same later.
 | Make DLF / RPF / RVM | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf, write an RVT-R master (.rvm), save an unlocked copy of a password-protected master |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, key files (Wii and dev common key, read from your own files), DI FPGA bitstream, boot on start, reset after loading |
-| Network hub | Find the hubs on the network (an NDEV shared by a Raspberry Pi or another PC) and use one: its games, a disc from this PC, drive controls, resets, sending a disc, its log (see Network hub) |
+| Network hub | Find the hubs on the network (an NDEV shared by a Raspberry Pi or another PC) and use one: its games, a disc from this PC, drive controls, resets, sending a disc, its log; the Disc access monitor and Debug output pages work for the hub's disc too (see Network hub) |
 | Log | Everything undev did |
 
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
@@ -118,6 +118,7 @@ python undev.py master game.rpf [out.rvm]   RVT-R master, byte for byte what mak
     [--password PW] [--trim]                (source: game folder, .rpf, .dlf, GameCube .iso, a master)
 python undev.py unlock game.rvm [out.rvm]   copy of a password-protected master that needs no password
 python3 undev.py hub [--password PW]        share this NDEV on the network (see Network hub)
+sudo python3 undev.py hub --install         ... set it up on a Raspberry Pi as a service, in one go
 python undev.py find                        the hubs on the network
 python undev.py remote [HOST] ACTION        use a hub: status, games, serve NAME, serve-local FILE,
                                             send FILE, stop, eject, errors MODE, pause, speed, swap, reset, log
@@ -333,7 +334,20 @@ and waits for undev on other computers. Those find it on the **Network hub** pag
 - serve a disc that stays on their own PC: the hub reads it over the network as the console
   asks for it, 256 KiB at a time (a password-protected master is unlocked on the PC);
 - send a disc image to the hub's folder (checked with SHA-256 when it arrives);
-- use the drive controls, Reset and Console reset, boot the NDEV, and read the hub's log.
+- use the drive controls, Reset and Console reset, boot the NDEV, and read the hub's log;
+- watch the console's reads on the **Disc access monitor** page, with file names (for a disc in
+  the hub's folder the hub makes the file map, with its own key files; for a disc on the PC, the
+  PC does);
+- read the console's debug output on the **Debug output** page: pick "Network hub" as the
+  source and the hub reads EXI TO USB for you (or a serial port: start the hub with
+  `--console-port /dev/ttyUSB0`). Check chips looks at the hub's chips, and the game's `.map` or
+  `.elf` next to it in the hub's folder names the functions in crash dumps.
+
+The hub also has a **web page** on the same port, for a phone or any browser with no undev:
+`http://raspberrypi.local:2626/` (the hub's log prints its address). It lists the hub's games to
+serve or change to, has the drive controls, Reset, Console reset and Boot NDEV, the hub's log and
+the debug output. With a hub password the page asks for it once and remembers the browser for
+30 days (Sign out forgets it).
 
 Finding a hub: undev asks the local network with a UDP broadcast on port 2626; with the
 `zeroconf` package installed on both sides, hubs are announced over mDNS too; and a typed
@@ -342,44 +356,53 @@ also across networks. Give the hub a password (`--password`, `--password-file` o
 `UNDEV_HUB_PASSWORD`): without one, anyone on the network can use the NDEV and add files to
 the hub's games folder. Names that point outside that folder are refused.
 
-On a Raspberry Pi (Raspberry Pi OS):
+On a Raspberry Pi (Raspberry Pi OS), copy undev and your NDEV-20100303 folder to the Pi (e.g.
+`~/undev`), then:
 
 ```
-sudo apt install python3-usb          # pyusb with the system's libusb
-# copy undev and your NDEV-20100303 folder to the Pi, e.g. ~/undev, then:
-cd ~/undev && sudo python3 undev.py setup          # udev rule: no root needed after this
-python3 undev.py hub --password 'something' --games ~/games
+sudo apt install python3-usb                       # pyusb with the system's libusb
+cd ~/undev && sudo python3 undev.py hub --install --password 'something'
 ```
+
+`hub --install` checks that Python can reach USB and that the NDEV package is there, installs
+the USB rule, writes a systemd service that runs the hub as you (the user who ran sudo) whenever
+the Pi starts, starts it, and prints the addresses to use from your PC and from a browser. The
+games folder is `~/games` unless you add `--games FOLDER`; `--name` and `--port` work too. The
+password is kept in `/etc/undev-hub.env`, readable by root only; running `--install` again
+without `--password` keeps it. `sudo python3 undev.py hub --uninstall` stops and removes the
+service. To run the hub by hand instead: `sudo python3 undev.py setup` once (the USB rule), then
+`python3 undev.py hub --password 'something' --games ~/games`.
 
 The hub needs no screen, keyboard or window (it doesn't load PySide6), so the Pi can run
 headless and be set up over SSH. Once it runs, nothing needs watching: it boots the NDEV when
 it's switched on, keeps trying while it's off, boots it again after it's power-cycled, and
-`systemctl stop` or Ctrl+C shut it down cleanly. Started by hand in an SSH session, it stops
-when you log out, so either keep it running with
-`nohup python3 undev.py hub --password 'something' --timestamps > hub.log 2>&1 &`
-(follow it with `tail -f hub.log`), or, better, let systemd start it whenever the Pi boots:
-save this as `/etc/systemd/system/undev-hub.service` (change the user and paths), then
-`sudo systemctl enable --now undev-hub`; `journalctl -u undev-hub -f` shows its log and
-`sudo systemctl restart undev-hub` restarts it:
+`systemctl stop` or Ctrl+C shut it down cleanly. `journalctl -u undev-hub -f` shows the
+service's log and `sudo systemctl restart undev-hub` restarts it. Started by hand in an SSH
+session, the hub stops when you log out; keep it running with
+`nohup python3 undev.py hub --password 'something' --timestamps > hub.log 2>&1 &` (follow it
+with `tail -f hub.log`). The service `--install` writes looks like this, if you'd rather set it
+up yourself (change the user and paths, and put the password in `/etc/undev-hub.env`):
 
 ```
 [Unit]
-Description=undev network hub
+Description=undev network hub (shares the NDEV on the network)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=pi
 WorkingDirectory=/home/pi/undev
-Environment=UNDEV_HUB_PASSWORD=something
+EnvironmentFile=-/etc/undev-hub.env
 ExecStart=/usr/bin/python3 /home/pi/undev/undev.py hub --games /home/pi/games
 Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-The protocol is documented at the top of `undevlib/hub.py` (JSON messages over TCP).
+The protocol is documented at the top of `undevlib/hub.py` (JSON messages over TCP; the same
+port answers web browsers).
 
 ## Debug output (experimental)
 
@@ -416,6 +439,9 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
    the game prints.
 4. Either way, a USB-serial adapter on the NDEV's serial port works: pick its COM port on
    the Debug output page (`console --serial COM3`; needs `pip install pyserial`).
+
+With the NDEV on a network hub, pick "Network hub" as the source on the Debug output page: the
+hub reads the console for you (see Network hub).
 
 ### Function names in crash dumps
 
@@ -492,7 +518,12 @@ annotation (all at once and arriving live), finding symbols next to and on a dis
 
 `python3 test_hub.py` runs a hub in front of the simulated NDEV and connects to it over
 TCP: discovery, passwords, serving games from the hub and from the client, drive controls,
-resets, sending files, names outside the games folder, disconnects and `undev.py remote`.
+resets, sending files, names outside the games folder, disconnects and `undev.py remote`; the
+monitor's events and the disc map (compared with one made locally), symbols, debug output and
+Check chips through the hub; the web page (signing in, the cookie, refusing a POST without its
+header, drive controls, names outside the folder, debug output, signing out) on the same port as
+undev clients; and `hub --install` / `--uninstall` against a scratch folder (the service, the
+root-only password file, the USB rule, the commands it runs, and each reason it refuses).
 
 `python3 test_rvm_password.py [NDEV-FOLDER]` checks password-protected masters: with a
 made-up table on its own, and, given the folder with your Revolution SDK, with the real

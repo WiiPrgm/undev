@@ -252,9 +252,9 @@ class MonitorPage(Page):
         self.header.addWidget(button("Clear", fn=self.clear))
         self.header.addWidget(button("Export CSV…", fn=self.export))
 
-        self.note = banner("Serve a disc on the Disc drive page: the console's reads show up here as it "
-                           "makes them, with the file each one is in, how long it took, and whether it came "
-                           "from the read-ahead cache.")
+        self.note = banner("Serve a disc on the Disc drive page, or through a hub on the Network hub page: the "
+                           "console's reads show up here as it makes them, with the file each one is in, how long "
+                           "it took, and whether it came from the read-ahead cache.")
         self.lay.addWidget(self.note)
         g = QGridLayout(); g.setSpacing(12)
         self.t_reads, self.t_data = StatTile("Reads"), StatTile("Data")
@@ -350,8 +350,10 @@ class MonitorPage(Page):
         self.files_proxy.setFilterFixedString(text)
 
     def current_emu(self):
+        """The local drive emulator, else the disc a connected hub serves (undevlib.hub.HubDrive)."""
         job = self.state.serving
-        return getattr(job, "emu", None) if job else None
+        emu = getattr(job, "emu", None) if job else None
+        return emu if emu is not None else getattr(self.state, "remote_drive", None)
 
     def tick(self):
         emu = self.current_emu()
@@ -373,7 +375,8 @@ class MonitorPage(Page):
             gen, img = self.gen, emu.img
             keys = self.win.key_files(getattr(img, "path", None))
             from undevlib.discbuild import disc_map
-            background(self.win, lambda job: disc_map(img, keys), log=False,
+            mapper = getattr(emu, "disc_map", None)       # a hub's disc: its map comes from the hub
+            background(self.win, lambda job: mapper(keys) if mapper else disc_map(img, keys), log=False,
                        on_done=lambda m: self._map_ready(gen, m),
                        on_fail=lambda e: self.map_note.setText("can't map the disc: " + e.split("\n")[0]))
         new = []

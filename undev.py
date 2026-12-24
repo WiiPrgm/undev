@@ -202,7 +202,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-24.3"
+UNDEV_VERSION = "2026-12-24.4"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -3366,19 +3366,43 @@ def cmd_unlock(args, fw):
     print("warning: " + note if note else "checksum: matches the master's (CRC-16)")
 
 
+class _ConsoleSource:
+    """Where the hub reads the console's debug output: poll() -> new bytes, close()."""
+
+    def __init__(self, poll, close, description):
+        self.poll, self.close, self.description = poll, close, description
+
+
 class UsbNdev:
     """The NDEV on this computer's USB ports, as the network hub uses it."""
 
-    def __init__(self, fw):
+    def __init__(self, fw, console_port=None):
         self.fw = fw
+        self.console_port = console_port    # read debug output from this serial port instead of EXI TO USB
+        self.exi1_busy = False              # EXI TO USB is open for debug output
 
     def boot(self, log):
         return bring_up(self.fw, settle=20.0, log=log)
 
     def status(self, serving):
         from undevgui import controller
-        st = controller.read_status(skip_di=serving)
+        st = controller.read_status(skip_di=serving, skip_exi1=self.exi1_busy)
         return {"found": bool(st), "ready": bool(serving) or controller.ready(st), "chips": st}
+
+    def open_console(self):
+        if self.console_port:
+            port = open_serial_console(self.console_port)
+            return _ConsoleSource(lambda: port.read(4096), port.close, "serial port %s" % self.console_port)
+        reader, dev = open_exi_console()
+        self.exi1_busy = True
+
+        def close():
+            self.exi1_busy = False
+            dev.close()
+        return _ConsoleSource(reader.poll, close, "EXI TO USB")
+
+    def peek(self):
+        return peek_uart_buffers()
 
     def open_di(self):
         di = pick(PID_DI)
@@ -3399,15 +3423,41 @@ def hub_password(args):
     return getattr(args, "password", None) or os.environ.get("UNDEV_HUB_PASSWORD") or None
 
 
+def cmd_hub_install(args, fw):
+    from undevlib import hubinstall
+
+    def firmware_problem():
+        try:
+            fw.check()
+        except RuntimeError as e:
+            return ("%s\nCopy your NDEV-20100303 folder next to undev.py (or give --drivers FOLDER), then run "
+                    "this again." % e)
+        return None
+    inst = hubinstall.Installer(os.path.join(SCRIPT_DIR, "undev.py"), UDEV_RULE, firmware_check=firmware_problem)
+    try:
+        if args.uninstall:
+            inst.uninstall()
+        else:
+            owner = args.user or os.environ.get("SUDO_USER") or ""
+            games = args.games or os.path.join(os.path.expanduser("~" + owner), "games")   # ~pi/games
+            inst.install(games, user=args.user, password=hub_password(args), name=args.name, port=args.port,
+                         console_port=args.console_port)
+    except hubinstall.InstallError as e:
+        sys.exit(str(e))
+
+
 def cmd_hub(args, fw):
     from undevlib import hub
+    if args.install or args.uninstall:
+        return cmd_hub_install(args, fw)
     if os.name == "nt" and _win_elevate_self():
         return
     games = os.path.abspath(args.games or SCRIPT_DIR)
 
     def out(line):                  # straight through, so a log file or the systemd journal is current
         print(time.strftime("%Y-%m-%d %H:%M:%S ") + line if args.timestamps else line, flush=True)
-    h = hub.Hub(games, UsbNdev(fw), name=args.name, password=hub_password(args), port=args.port,
+    h = hub.Hub(games, UsbNdev(fw, console_port=args.console_port), name=args.name, password=hub_password(args),
+                port=args.port,
                 version=UNDEV_VERSION, discovery=not args.no_discovery, out=out)
     if os.name != "nt":
         import signal
@@ -3681,13 +3731,15 @@ def cmd_console(args, fw):
         sys.exit("\nEXI TO USB stopped answering (%s)" % e)
 
 
-def symbols_for_disc(path):
-    """(Symbols, where they came from) for a disc: a .map/.elf next to it or in its game
-    folder, else one inside the disc's file system. (None, None) if there's none."""
+def _symbol_sources(path):
+    """(Symbols, where, raw bytes or None) for a disc: a .map/.elf next to it or in its game
+    folder, else one inside the disc's file system; (None, None, None) if there's none."""
     from undevlib import symbols as S, discbuild as db
     for p in S.candidates(path):
         try:
-            return S.load(p), p
+            with open(p, "rb") as f:
+                data = f.read()
+            return S.load(data, name=os.path.basename(p)), p, data
         except (OSError, S.SymbolError):
             continue
     try:
@@ -3696,13 +3748,30 @@ def symbols_for_disc(path):
         for name, size, read in S.on_disc(img, info["fs_base"], info["fs_shift"]):
             if size > 64 << 20:
                 continue
+            data = read()
             try:
-                return S.load(read(), name=name), "%s (on the disc)" % name
+                return S.load(data, name=name), "%s (on the disc)" % name, data
             except S.SymbolError:
                 continue
     except Exception:
         pass
-    return None, None
+    return None, None, None
+
+
+def symbols_for_disc(path):
+    """(Symbols, where they came from) for a disc: a .map/.elf next to it or in its game
+    folder, else one inside the disc's file system. (None, None) if there's none."""
+    syms, where, _data = _symbol_sources(path)
+    return syms, where
+
+
+def symbol_file_for_disc(path):
+    """(the symbol file's bytes, its name) for a disc, as symbols_for_disc finds it (the hub
+    sends these to clients), or (None, None)."""
+    syms, where, data = _symbol_sources(path)
+    if syms is None:
+        return None, None
+    return data, os.path.basename(where) if os.path.isabs(str(where)) else where
 
 
 def _load_symbols(args):
@@ -3898,6 +3967,14 @@ def main():
     hb.add_argument("--password-file", metavar="FILE", help="read the password from a file")
     hb.add_argument("--no-boot", action="store_true", help="don't boot the NDEV on start")
     hb.add_argument("--no-discovery", action="store_true", help="don't answer discovery broadcasts")
+    hb.add_argument("--games", default=argparse.SUPPRESS, metavar="FOLDER",
+                    help="the hub's games folder (also accepted before 'hub')")
+    hb.add_argument("--console-port", metavar="PORT", help="read the console's debug output from this serial "
+                    "port (e.g. /dev/ttyUSB0) instead of EXI TO USB")
+    hb.add_argument("--install", action="store_true", help="Linux (Raspberry Pi), with sudo: install the USB rule "
+                    "and a systemd service that runs the hub, start it, and show its address")
+    hb.add_argument("--uninstall", action="store_true", help="with sudo: stop the hub and remove its service")
+    hb.add_argument("--user", help="--install: the user the hub runs as (default: the one who ran sudo)")
     hb.add_argument("--timestamps", action="store_true", help="put the date and time on each log line "
                                                               "(for a log file; the systemd journal adds its own)")
     fd = sub.add_parser("find", help="list the undev hubs on the network")

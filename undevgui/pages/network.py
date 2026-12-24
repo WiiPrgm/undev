@@ -27,6 +27,10 @@ class NetworkPage(Page):
         self.log_next = 0
         self.polling = False
         self.local_img = None
+        self.local_path = None              # a disc served from this PC through the hub
+        self.feed = None                    # undevlib.hub.HubDrive for the disc access monitor
+        self.address = None                 # (host, port) of the connected hub
+        self.status = None
         self.relay = _Relay()
         self.relay.got.connect(self._got)
         self.header.addWidget(button("Find hubs", fn=self.find, tip="Ask the local network which hubs are there"))
@@ -204,6 +208,7 @@ class NetworkPage(Page):
 
         def done(c):
             self.client = c
+            self.address = key
             self.passwords[key] = pw
             self.log_next = 0
             self.log_view.clear()
@@ -221,7 +226,9 @@ class NetworkPage(Page):
     def disconnect(self):
         self.timer.stop()
         c, self.client = self.client, None
-        self.local_img = None
+        self.local_img = self.local_path = None
+        self.feed = self.status = None
+        self.state.remote_drive = None
         if c:
             try:
                 c.close()
@@ -241,23 +248,31 @@ class NetworkPage(Page):
             return
         self.polling = True
         since = self.log_next
+        feed = self.feed
 
         def run():
             try:
                 st = c.call("status", timeout=5)
                 lg = c.call("log", timeout=5, since=since)
-                self.relay.got.emit("status", (c, st, lg))
+                ev = None
+                if st.get("serving"):                 # the disc access monitor's reads
+                    try:
+                        ev = c.events(since=feed.next if feed else 0, session=feed.session if feed else None)
+                    except Exception:
+                        ev = None                     # an older hub without "events"
+                self.relay.got.emit("status", (c, st, lg, ev))
             except Exception as e:
                 self.relay.got.emit("poll_failed", (c, str(e)))
         threading.Thread(target=run, daemon=True).start()
 
     def _got(self, kind, value):
         if kind == "status":
-            c, st, lg = value
+            c, st, lg, ev = value
             self.polling = False
             if c is not self.client:
                 return
             self.status = st
+            self._feed(c, st, ev)
             for _n, t, line in lg["lines"]:
                 self.log_view.appendPlainText(time.strftime("%H:%M:%S  ", time.localtime(t)) + line)
             if lg["lines"]:
@@ -266,6 +281,40 @@ class NetworkPage(Page):
             self._show_status(st)
         elif kind == "poll_failed":
             self.polling = False
+
+    def _feed(self, c, st, ev):
+        """Keep the disc access monitor's view of the hub's disc (state.remote_drive) current."""
+        from undevlib.hub import HubDrive
+        if not st.get("serving") or not ev or not ev.get("serving"):
+            self.feed = None
+            self.state.remote_drive = None
+            return
+        if self.feed is None or self.feed.session != ev["session"] or self.feed.client is not c:
+            mine = (st["serving"] or {}).get("mine")
+            self.feed = HubDrive(c, ev["session"], self.local_img if mine else None)
+        self.feed.feed(ev)
+        self.state.remote_drive = self.feed
+        if len(ev.get("events") or ()) >= 5000:        # behind: catch up sooner than the next second
+            QTimer.singleShot(150, self.poll)
+
+    def hub_label(self):
+        """'name (host:port)' of the connected hub, or None."""
+        c = self.client
+        if not c or c.closed:
+            return None
+        return "%s (%s:%d)" % (c.name, self.address[0], self.address[1]) if self.address else c.name
+
+    def served_disc(self):
+        """What the debug page needs for symbols: ('local', path) for a disc served from this PC,
+        ('hub', name) for a game in the hub's folder, or None."""
+        s = (self.status or {}).get("serving") if self.client else None
+        if not s:
+            return None
+        if s.get("mine") and self.local_path:
+            return ("local", self.local_path)
+        if not s.get("remote"):
+            return ("hub", s.get("disc") or s["name"])
+        return None
 
     def _show_status(self, st):
         s = st.get("serving")
@@ -281,6 +330,8 @@ class NetworkPage(Page):
         else:
             txt = "Nothing served. "
         txt += "\nNDEV %s · games in %s · %d client(s)" % (nd, st["games_folder"], len(st.get("clients", [])))
+        if self.address:
+            txt += "\nFrom a phone or any browser: http://%s:%d/" % self.address
         self.hub_state.setText(txt)
         b = self.drive_btns
         for k, on in (("retry", s and s["errors"] == "retry"), ("fatal", s and s["errors"] == "fatal"),
@@ -397,6 +448,7 @@ class NetworkPage(Page):
             self.win.alert("Serve from this PC", "That's a retail disc: convert it first (Game library → Convert…).")
             return
         self.local_img = img
+        self.local_path = p
         lock = threading.Lock()
 
         def read(off, n):

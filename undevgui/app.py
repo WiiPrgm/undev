@@ -34,6 +34,7 @@ class State:
         self.phase = "idle"         # idle / waiting / booting / ready / failed / none
         self.serving = None         # Job while the disc drive is emulated
         self.console_active = False # the Debug output page has EXI TO USB open
+        self.remote_drive = None    # undevlib.hub.HubDrive while a connected hub serves a disc
         self.library = []           # undevlib.library.scan() entries
         self.library_info = {}      # path -> details
         self.library_note = None

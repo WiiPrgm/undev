@@ -1,4 +1,4 @@
-"""Debug output: the console's OSReport text, from EXI TO USB or a serial port."""
+"""Debug output: the console's OSReport text, from EXI TO USB, a serial port, or a network hub."""
 import os, time
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtGui import QTextCursor
@@ -8,21 +8,46 @@ from ..widgets import banner, button, set_banner
 import undev
 
 EXI = "EXI TO USB (no extra hardware)"
+HUB = "Network hub: "
 
 
 class Reader(QThread):
     got = Signal(str)
     failed = Signal(str)
+    info = Signal(str)
 
-    def __init__(self, source, encoding):
+    def __init__(self, source, encoding, client=None):
         super().__init__()
         self.source, self.encoding, self.stop = source, encoding, False
+        self.client = client                # undevlib.hub.HubClient: the hub reads the console for us
         self.count = 0
+
+    def _run_hub(self, text):
+        pos, last = 0, ()
+        while not self.stop:
+            data, pos, err, src = self.client.console(pos)
+            if (err, src) != last:
+                last = (err, src)
+                if err:
+                    self.failed.emit("the hub: " + err)
+                elif src:
+                    self.info.emit("the hub reads %s" % src)
+            if data:
+                self.count += len(data)
+                self.got.emit(text.feed(data))
+            else:
+                for _ in range(5):
+                    if self.stop:
+                        break
+                    time.sleep(0.05)
 
     def run(self):
         dev = port = None
         try:
             text = undev.ConsoleText(self.encoding)
+            if self.client is not None:
+                self._run_hub(text)
+                return
             if self.source == EXI:
                 reader, dev = undev.open_exi_console()
                 read = reader.poll
@@ -83,16 +108,33 @@ class DebugPage(Page):
         self.syms_manual = False
         self.syms_disc = None        # the disc the automatic symbols came from
         self.annot = None
+        self._ports = None
         self.fill_sources()
 
+    def _hub_page(self):
+        try:
+            return self.win.pages[self.win.page_labels.index("Network hub")]
+        except (ValueError, AttributeError):
+            return None
+
     def fill_sources(self):
+        """EXI TO USB, the serial ports, and a connected hub (which reads the console for us)."""
         cur = self.src.currentText()
+        hub = self._hub_page()
+        label = hub.hub_label() if hub else None
+        if self._ports is None:
+            self._ports = undev.list_serial_ports()
+        items = [EXI] + ["%s  %s" % p for p in self._ports] + ([HUB + label] if label else [])
+        if items == [self.src.itemText(i) for i in range(self.src.count())]:
+            return
+        self.src.blockSignals(True)
         self.src.clear()
-        self.src.addItem(EXI)
-        for dev, desc in undev.list_serial_ports():
-            self.src.addItem("%s  %s" % (dev, desc))
+        self.src.addItems(items)
         i = self.src.findText(cur)
+        if i < 0 and label and cur.startswith(HUB):
+            i = len(items) - 1
         self.src.setCurrentIndex(max(i, 0))
+        self.src.blockSignals(False)
 
     # ---------------------------------------------------------------- symbols
     def _served_path(self):
@@ -121,14 +163,43 @@ class DebugPage(Page):
         self.sym_btn.setText("Symbols ✓" if self.syms else "Symbols…")
 
     def auto_symbols(self):
-        """Symbols for the disc being served, unless some were chosen by hand."""
+        """Symbols for the disc being served (here, or through a hub), unless some were chosen
+        by hand."""
+        if self.syms_manual:
+            return
         p = self._served_path()
-        if self.syms_manual or not p or p == self.syms_disc:
+        if not p:
+            hub = self._hub_page()
+            served = hub.served_disc() if hub else None
+            if served and served[0] == "local":
+                p = served[1]
+            elif served:
+                key = ("hub", hub.hub_label(), served[1])
+                if key != self.syms_disc:
+                    self.syms_disc = key
+                    self._hub_symbols(hub.client, served[1])
+                return
+        if not p or p == self.syms_disc:
             return
         self.syms_disc = p
         syms, where = undev.symbols_for_disc(p)
         if syms:
             self._set_symbols(syms, where, False)
+
+    def _hub_symbols(self, client, disc):
+        """Fetch the game's .map/.elf from the hub's folder, in the background."""
+        from ..jobs import background
+        from undevlib import symbols as S
+
+        def work(job):
+            data, name = client.symbols()
+            return (S.load(data, name=name), name) if data else None
+
+        def done(r):
+            if r and not self.syms_manual:
+                self._set_symbols(r[0], "%s on the hub" % r[1], False)
+        background(self.win, work, on_done=done, log=False,
+                   on_fail=lambda e: self.win.log("[debug] symbols from the hub: %s" % e.split("\n")[0]))
 
     def choose_symbols(self):
         from undevlib import symbols as S
@@ -146,11 +217,21 @@ class DebugPage(Page):
         if self.reader:
             return
         self.auto_symbols()
-        self.reader = Reader(self.src.currentText(), self.enc.currentText())
+        source = self.src.currentText()
+        client = None
+        if source.startswith(HUB):
+            hub = self._hub_page()
+            client = hub.client if hub else None
+            if client is None or client.closed:
+                self.win.alert("Debug output", "The hub isn't connected any more: connect on the Network hub page.")
+                self.fill_sources()
+                return
+        self.reader = Reader(source, self.enc.currentText(), client)
         self.reader.got.connect(self._got)
         self.reader.failed.connect(self._failed)
+        self.reader.info.connect(lambda t: self.status.setText("Reading %s · %s" % (source, t)))
         self.reader.finished.connect(self._finished)
-        self.state.console_active = self.src.currentText() == EXI
+        self.state.console_active = source == EXI
         from ..jobs import track
         track(self.reader).start()
         self.status.setText("Reading %s…" % self.src.currentText())
@@ -185,6 +266,14 @@ class DebugPage(Page):
             self.win.alert("Debug output", "Stop reading EXI TO USB first.")
             return
         from ..jobs import background
+        work = lambda job: undev.peek_uart_buffers()          # noqa: E731
+        if self.src.currentText().startswith(HUB):            # the chips on the hub
+            hub = self._hub_page()
+            client = hub.client if hub else None
+            if client is None or client.closed:
+                self.win.alert("Debug output", "The hub isn't connected any more.")
+                return
+            work = lambda job: client.peek()                  # noqa: E731
 
         def done(bufs):
             lines = ["", "── UART buffers (printable text means that chip hears the console) ──"]
@@ -194,8 +283,7 @@ class DebugPage(Page):
             if not bufs:
                 lines.append("no chip is running its program: boot the NDEV first")
             self.out.appendPlainText("\n".join(lines) + "\n")
-        background(self.win, lambda job: undev.peek_uart_buffers(), on_done=done,
-                   on_fail=lambda e: self._failed(e.split("\n")[0]))
+        background(self.win, work, on_done=done, on_fail=lambda e: self._failed(e.split("\n")[0]))
 
     def save(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save the output", os.path.join(os.getcwd(), "osreport.txt"),
@@ -211,6 +299,8 @@ class DebugPage(Page):
         except Exception as e:
             self.win.log("[debug] symbols: %s" % e)
         running = self.reader is not None
+        if not running:
+            self.fill_sources()
         self.go.setEnabled(not running)
         self.halt.setEnabled(running)
         self.src.setEnabled(not running)
