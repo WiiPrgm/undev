@@ -18,11 +18,12 @@ Requirements:  Python 3.8+,  pip install pyusb libusb-package  (+ PySide6 for th
 
 Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py                          the window: boots the NDEV, serves discs, builds .dlf/.rpf
+  python undev.py simple                   the simple window: ODEM's controls only, you pick the disc
   python undev.py init                     boot the NDEV (load USB chip programs and FPGAs)
   python undev.py serve game.rpf --reset   emulate the disc drive (.rpf, .dlf, .rvm, .gcm, .iso)
       [--swap disc2.rpf] [--real-speed]    while serving: E eject/load, S change disc, P pause,
                                            R/F/N retry/fatal/no disc errors, T real speed, H help
-  python undev.py list | info | reset
+  python undev.py list | info | reset [--console]
   python undev.py inspect game.rpf [--verify]
   python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
   python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
@@ -94,7 +95,7 @@ DI_FPGA_VER = 0x1E        # what ODEM logs as "Hardware Revision"
 DI_WDATA_MEM = 0x10000000 # FPGA buffer holding data the console wrote
 
 # EXI ("Mr. EXI") FPGA registers
-EXI_CTRL = 0x00           # bit7 = CPU hard reset (active low), bit6 = 2nd reset line
+EXI_CTRL = 0x00           # bit7 = CPU hard reset, bit6 = 2nd reset line, bit5 = console reset (all active low)
 EXI_RXD = 0x04            # 32-bit mail from console (2 words)
 EXI_TXD = 0x08            # 32-bit mail to console   (2 words)
 EXI_FPGA_VER = 0x0C
@@ -194,7 +195,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.7"
+UNDEV_VERSION = "2026-12-23.8"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -627,6 +628,9 @@ class ExiBridge(FX2Device):
 
     def reset_cpu(self):
         self.pulse_line(0x80)     # what ODEM.exe -r / "Reset" does
+
+    def console_reset(self):
+        self.pulse_line(0x20, 0.3)   # ODEM's "Console reset": bit 5 low for 300 ms
 
     # shared memory + mailbox (debugger channel) --------------------------
     def shmem_read(self, offset, nbytes):
@@ -2533,9 +2537,13 @@ def cmd_reset(args, fw):
     if exi is None:
         sys.exit("no initialised 'Mr. EXI' device found (run 'init' first)")
     exi.open()
-    exi.reset_cpu()
+    if getattr(args, "console", False):
+        exi.console_reset()
+        print("console reset (ODEM's Console reset)")
+    else:
+        exi.reset_cpu()
+        print("NDEV CPU reset pulsed")
     exi.close()
-    print("NDEV CPU reset pulsed")
 
 
 def cmd_inspect(args, fw):
@@ -3025,12 +3033,15 @@ def cmd_ndev_info(args, fw):
             print("installed %s: %s" % (k, v))
 
 
-def run_gui():
+def run_gui(simple=False):
     import importlib.util
     if importlib.util.find_spec("PySide6") is None:
         print("The undev window needs PySide6:  pip install PySide6\n"
               "(or use the commands: python undev.py --help)")
         return 1
+    if simple:
+        from undevgui.simple import main as simple_main
+        return simple_main()
     from undevgui.app import main as gui_main
     return gui_main()
 
@@ -3052,6 +3063,9 @@ def main():
     g.add_argument("--no-elevate", action="store_true", help="Windows: don't ask for administrator rights")
     g.add_argument("--no-mockups", action="store_true", help="hide the proposed (mockup) pages")
     g.add_argument("--screenshots", action="store_true", help=argparse.SUPPRESS)
+    sm = sub.add_parser("simple", help="open the simple window: only ODEM's controls, you pick the disc")
+    sm.add_argument("--no-connect", action="store_true", help="don't boot the NDEV on start")
+    sm.add_argument("--no-elevate", action="store_true", help="Windows: don't ask for administrator rights")
     st = sub.add_parser("setup", help="one-time driver setup (Windows: WinUSB; Linux: udev rule)")
     st.add_argument("--remove", action="store_true", help="undo the setup")
     st.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
@@ -3063,7 +3077,8 @@ def main():
     ini.add_argument("--no-exi-patch", action="store_true",
                      help="load Nintendo's EXI TO USB program unchanged (no debug output)")
     ini.add_argument("--pause", action="store_true", help=argparse.SUPPRESS)
-    sub.add_parser("reset")
+    rs = sub.add_parser("reset", help="hardware reset of the console (ODEM's Reset)")
+    rs.add_argument("--console", action="store_true", help="ODEM's Console reset instead")
     e = sub.add_parser("extract")
     e.add_argument("out_dir")
     s = sub.add_parser("serve")
@@ -3125,6 +3140,8 @@ def main():
     args = ap.parse_args()
     if args.cmd is None or args.cmd == "gui":
         return run_gui()
+    if args.cmd == "simple":
+        return run_gui(simple=True)
     if args.drivers:
         fw = FirmwareStore(args.drivers, args.di_fpga)
     else:

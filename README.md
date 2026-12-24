@@ -35,6 +35,26 @@ the ideas; `--no-mockups` or Settings hides them.
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
 administrator rights), `--no-mockups`.
 
+### Simple window
+
+`python undev.py simple` (or double-click `undev-simple.pyw` on Windows) opens a
+smaller window with only what Nintendo's ODEM offers, and no game library: nothing is
+scanned. It boots the NDEV on start like the full window, then:
+
+- **Open…** picks a disc (.rpf, .dlf, .rvm, .gcm, .iso, .wbfs); the last ten are in the
+  list next to it. Opening a disc while one is loaded changes it like a real disc change.
+- **Load** puts the disc in the drive (starts the emulator); **Stop** takes it out.
+- The status shows ODEM's words: READY, EJECT, LOADING, REMOVING, PAUSE.
+- **Eject**, **Pause**, **Reset** (hardware reset) and **Console reset**, as in ODEM.
+- **Retry error emulation**, **Fatal error emulation** and **Transfer-rate emulation**.
+- The log, with **Clear** and **Save…**.
+
+It shares the full window's settings (NDEV folder, DI FPGA bitstream) and drive code,
+so streaming audio and GameCube discs work the same. Retail discs need converting in the
+full window or with `undev.py convert` first. Console reset does what ODEM's does (holds
+bit 5 of Mr. EXI's control register low for 0.3 s; `undev.py reset --console` too); it
+hasn't been tried with undev on hardware yet.
+
 ## Requirements
 
 - Python 3.8+

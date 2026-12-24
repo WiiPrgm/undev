@@ -381,7 +381,7 @@ class MainWindow(QMainWindow):
         super().closeEvent(e)
 
 
-def _elevate_windows(argv):
+def _elevate_windows(argv, cmd="gui"):
     """Windows: rerun as administrator (one prompt), because putting WinUSB back on the NDEV's
     chips after they reconnect needs admin rights. Returns True if this process should exit."""
     if os.name != "nt" or "--no-elevate" in argv:
@@ -396,8 +396,9 @@ def _elevate_windows(argv):
     w = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.exists(w):
         exe = w
-    rest = [a for a in argv[1:] if a != "gui"]
-    params = " ".join('"%s"' % a for a in [os.path.abspath(sys.argv[0]), "gui"] + rest + ["--no-elevate"])
+    rest = [a for a in argv[1:] if a != cmd]
+    script = os.path.join(undev.SCRIPT_DIR, "undev.py")
+    params = " ".join('"%s"' % a for a in [script, cmd] + rest + ["--no-elevate"])
     r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
     return r > 32          # declined: carry on without admin rights
 

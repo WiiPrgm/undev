@@ -59,16 +59,20 @@ def boot(fw, log, force_fpga=False, exi_patch=True):
     return undev.bring_up(fw, settle=20.0, force_fpga=force_fpga, log=log, exi_patch=exi_patch)
 
 
-def reset_console(log):
+def reset_console(log, console=False):
+    """ODEM's Reset (hardware reset), or with console=True its Console reset."""
     exi = undev.pick(undev.PID_EXI, exi_type=2)
     if exi is None:
         raise RuntimeError("Mr. EXI isn't running its program: boot the NDEV first")
     exi.open()
     try:
-        exi.reset_cpu()
+        if console:
+            exi.console_reset()
+        else:
+            exi.reset_cpu()
     finally:
         exi.close()
-    log("[reset] console reset pulsed")
+    log("[reset] console reset" if console else "[reset] console reset pulsed")
 
 
 def serve(job, path, reset_after, verbose, real_speed=False):
