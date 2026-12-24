@@ -88,14 +88,16 @@ class LockedFake(tm.FakeDIBridge):
 class FakeNdev:
     def __init__(self, fake):
         self.fake, self.resets, self.boots = fake, [], 0
+        self.ready = False
 
     def boot(self, log):
         self.boots += 1
+        self.ready = True
         log("[boot] simulated NDEV ready")
         return True
 
     def status(self, serving):
-        return {"found": True, "ready": True, "chips": {"DI TO USB": {"running": True}}}
+        return {"found": True, "ready": self.ready or serving, "chips": {"DI TO USB": {"running": True}}}
 
     def open_di(self):
         di = undev.DIBridge(self.fake)
@@ -136,7 +138,7 @@ def main():
         h = hub.Hub(games, nd, name="Test hub", password="pw-123", port=0, host="127.0.0.1",
                     version=undev.UNDEV_VERSION, out=lines.append)
         h.start(boot=True)
-        check(wait(lambda: h.booted), "the hub starts, finds the NDEV ready and listens")
+        check(wait(lambda: h.booted) and nd.boots == 1, "the hub starts, boots the NDEV and listens")
         found = hub.discover(timeout=0.5, targets=["127.0.0.1"], port=h.port)
         mine = [f for f in found if f["port"] == h.port]
         check(len(mine) == 1 and mine[0]["name"] == "Test hub" and mine[0]["auth"] and mine[0]["booted"],
@@ -214,6 +216,9 @@ def main():
         check(any("serving Game.rpf" in l for _n, _t, l in log) and any("saved Sent Disc.iso" in l for _n, _t, l in log),
               "the hub's log")
         c.close()
+
+        nd.ready = False                      # the NDEV was switched off and on
+        check(wait(lambda: nd.boots == 2 and h.booted, 8), "an NDEV that was power-cycled is booted again")
 
         env = dict(os.environ, PYTHONPATH=HERE)
         r = subprocess.run([sys.executable, os.path.join(HERE, "undev.py"), "remote", "127.0.0.1:%d" % h.port,

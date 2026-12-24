@@ -417,24 +417,32 @@ class Hub:
             self.log("[hub] mDNS announcement failed: %s" % e)
 
     def _boot_loop(self):
-        """Boot the NDEV, and keep trying while it's off."""
+        """Boot the NDEV, keep trying while it's off, and boot it again if it was power-cycled
+        (checked every 5 seconds while nothing is served)."""
         warned = False
-        while self.running and not self.booted:
-            try:
-                st = self.ndev.status(False)
-            except Exception:
-                st = {}
-            if st.get("ready"):
-                self.booted = True
-                self.log("[hub] the NDEV is ready")
-                return
-            if st.get("found"):
-                self.boot()
-                if self.booted:
-                    return
-            elif not warned:
-                self.log("[hub] waiting for the NDEV (power it on and connect DI TO USB and Mr. EXI)")
-                warned = True
+        while self.running:
+            if not self.serving and not self.booting:
+                try:
+                    st = self.ndev.status(False)
+                except Exception:
+                    st = {}
+                self._nd = (time.monotonic(), False, st)
+                if st.get("ready"):
+                    if not self.booted:
+                        self.log("[hub] the NDEV is ready")
+                    self.booted, warned = True, False
+                elif st.get("found"):
+                    if self.booted:
+                        self.log("[hub] the NDEV needs booting again (was it switched off?)")
+                    self.booted = False
+                    try:
+                        self.boot()
+                    except HubError:
+                        pass
+                else:
+                    if self.booted or not warned:
+                        self.log("[hub] waiting for the NDEV (power it on and connect DI TO USB and Mr. EXI)")
+                    self.booted, warned = False, True
             for _ in range(50):
                 if not self.running:
                     return
