@@ -24,7 +24,7 @@ Running undev.py with no command opens the window (undevgui/). Commands:
       [--swap disc2.rpf] [--real-speed]    while serving: E eject/load, S change disc, P pause,
                                            R/F/N retry/fatal/no disc errors, T real speed, H help
   python undev.py list | info | reset [--console]
-  python undev.py inspect game.rpf [--verify]
+  python undev.py inspect game.rpf [--verify] [--password PW]
   python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
   python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
   python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
@@ -195,7 +195,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.11"
+UNDEV_VERSION = "2026-12-23.12"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1424,6 +1424,7 @@ class DiscImage:
         self.f.seek(0, 2)
         self.data_size = self.f.tell() - header
         self.size = disc_size if disc_size else self.data_size
+        self.plain = None       # a password-protected master's first 0x20000 bytes, unscrambled
 
     def read(self, offset, length):
         """Returns (data, ok).  Bytes past the end of the file are zeros."""
@@ -1434,10 +1435,14 @@ class DiscImage:
         ok = offset + length <= self.size
         if len(out) < length:
             out += b"\x00" * (length - len(out))
+        if self.plain is not None and offset < len(self.plain):
+            k = min(length, len(self.plain) - offset)
+            out = self.plain[offset:offset + k] + out[k:]
         return out, ok
 
     def describe(self):
-        lines = ["raw image, %d bytes of data, header skip %#x" % (self.data_size, self.header)]
+        lines = ["raw image, %d bytes of data, header skip %#x%s" % (
+            self.data_size, self.header, ", password-protected (unlocked)" if self.plain is not None else "")]
         h = self.read(0, 0x40)[0]
         kind = _disc_magic(h)
         if kind:
@@ -1638,9 +1643,24 @@ class RpfImage:
         return lines
 
 
-def open_image(path, header=None, disc_size=None):
+RVM_PASSWORDS = {}          # password-protected masters: normalised path -> password (this session only)
+RVM_TABLE_DIRS = []         # more places to look for the SDK's makervm.dll (the GUI's NDEV folder)
+
+
+def _pw_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def remember_password(path, password):
+    """Use `password` for the password-protected master at `path` from now on (in memory)."""
+    RVM_PASSWORDS[_pw_key(path)] = password
+
+
+def open_image(path, header=None, disc_size=None, password=None):
     """Picks the right reader for a disc source: .rpf (by its magic), .dlf, or a raw image.
-    .rvm/.gcm master images start with a 0x8000-byte header, like ODEM's DlfFile.dll reads them."""
+    .rvm/.gcm master images start with a 0x8000-byte header, like ODEM's DlfFile.dll reads them.
+    A password-protected master (makervm -e) needs its password: `password`, or one given to
+    remember_password(); undevlib.rvmcrypt.RvmLocked says what's missing."""
     with open(path, "rb") as f:
         head = f.read(4)
     if len(head) == 4 and struct.unpack("<I", head)[0] == RpfImage.MAGIC:
@@ -1654,7 +1674,31 @@ def open_image(path, header=None, disc_size=None):
         return WbfsImage(path)
     if header is None:
         header = master_header(path, ext)
-    return DiscImage(path, header=header, disc_size=disc_size)
+    img = DiscImage(path, header=header, disc_size=disc_size)
+    if header == 0x8000:
+        from undevlib import rvmcrypt
+        img.f.seek(0)
+        if rvmcrypt.is_protected(img.f.read(rvmcrypt.FLAG + 1)):
+            _unlock_master(img, path, password, rvmcrypt)
+    return img
+
+
+def _unlock_master(img, path, password, rvmcrypt):
+    name = os.path.basename(path)
+    pw = password if password is not None else RVM_PASSWORDS.get(_pw_key(path))
+    if pw is None:
+        raise rvmcrypt.RvmLocked("%s is password-protected (makervm -e): give its password "
+                                 "(--password, or undev asks for it in the window)" % name, "password")
+    table = rvmcrypt.find_table(list(RVM_TABLE_DIRS) + search_dirs())
+    if table is None:
+        raise rvmcrypt.RvmLocked("%s is password-protected, and undev needs makervm.dll from your Revolution SDK "
+                                 "(X86/bin) to unlock it: put the SDK next to undev or in the NDEV folder" % name,
+                                 "table")
+    img.f.seek(img.header)
+    plain = rvmcrypt.unlock(img.f.read(rvmcrypt.SIZE), pw, table)
+    if plain is None:
+        raise rvmcrypt.RvmLocked("wrong password for %s" % name, "wrong")
+    img.plain = plain[:max(0, min(len(plain), img.data_size))]
 
 
 def _disc_magic(h):
@@ -2710,10 +2754,17 @@ def cmd_reset(args, fw):
     exi.close()
 
 
+def _cli_open_errors():
+    from undevlib.rvmcrypt import RvmLocked
+    return (OSError, RpfError, RvmLocked)
+
+
 def cmd_inspect(args, fw):
+    if args.password is not None:
+        remember_password(args.image, args.password)
     try:
         img = open_image(args.image, header=args.header)
-    except (OSError, RpfError) as e:
+    except _cli_open_errors() as e:
         sys.exit("cannot open %s: %s" % (args.image, e))
     for line in img.describe():
         print(line)
@@ -2810,6 +2861,10 @@ def serve_key(emu, key, discs, at):
 
 def cmd_serve(args, fw):
     from undevlib.discbuild import image_info
+    if args.password is not None:
+        for name in [args.image] + args.swap:
+            remember_password(find_game(name, args.games), args.password)
+            remember_password(name, args.password)
     for name in [args.image] + args.swap:
         if image_info(find_game(name, args.games)).get("retail"):
             sys.exit("%s is retail-signed: the NDEV can't boot it as it is.\n"
@@ -2820,14 +2875,14 @@ def cmd_serve(args, fw):
         p = find_game(name, args.games)
         try:
             discs.append((p, open_image(p, header=args.header, disc_size=args.disc_size)))
-        except (OSError, RpfError) as e:
+        except _cli_open_errors() as e:
             sys.exit("cannot open %s: %s" % (p, e))
     di = pick(PID_DI, args.serial)
     if di is None:
         sys.exit("no initialised DI device found (run 'init' first)")
     try:
         img = open_image(args.image, header=args.header, disc_size=args.disc_size)
-    except (OSError, RpfError) as e:
+    except _cli_open_errors() as e:
         sys.exit("cannot open %s: %s" % (args.image, e))
     for line in img.describe():
         print(line)
@@ -3247,6 +3302,7 @@ def main():
     e.add_argument("out_dir")
     s = sub.add_parser("serve")
     s.add_argument("image")
+    s.add_argument("--password", help="the password of a password-protected .rvm (makervm -e)")
     s.add_argument("--header", type=lambda v: int(v, 0), default=None,
                    help="bytes to skip at file start (default: 0x8000 for a mastered .gcm/.rvm, "
                         "0 for a raw image, worked out from where the disc header is)")
@@ -3260,6 +3316,7 @@ def main():
     s.add_argument("-v", "--verbose", action="store_true")
     i = sub.add_parser("inspect", help="describe a disc source without touching the NDEV")
     i.add_argument("image")
+    i.add_argument("--password", help="the password of a password-protected .rvm (makervm -e)")
     i.add_argument("--header", type=lambda v: int(v, 0), default=None)
     i.add_argument("--verify", action="store_true",
                    help=".rpf: check every FST file against the table")

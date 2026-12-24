@@ -43,6 +43,18 @@ class State:
         self.log_widget = None
 
 
+def ask_rvm_password(parent, path, why="password"):
+    """The password prompt for a password-protected .rvm/.gcm (makervm -e), used by both windows."""
+    from PySide6.QtWidgets import QInputDialog, QLineEdit
+    name = os.path.basename(path)
+    text = ("That password didn't work. Try again:" if why == "wrong" else
+            "%s is password-protected (it was made with makervm -e).\nPassword:" % name)
+    pw, ok = QInputDialog.getText(parent, "Password for %s" % name, text, QLineEdit.Password)
+    if ok:
+        undev.remember_password(path, pw)
+    return ok
+
+
 class MainWindow(QMainWindow):
     def __init__(self, args=()):
         super().__init__()
@@ -54,6 +66,7 @@ class MainWindow(QMainWindow):
         self.state.log_widget = QPlainTextEdit(); self.state.log_widget.setObjectName("Log")
         self.state.log_widget.setReadOnly(True)
         self.state.fw = self.make_firmware_store()
+        undev.RVM_TABLE_DIRS[:] = self.search_dirs()      # where makervm.dll may be (password-protected .rvm)
         self.busy_job = False
         self._boot_t0 = None
 
@@ -203,6 +216,11 @@ class MainWindow(QMainWindow):
     def retail_key_dirs(self, path=None):
         """Where to look for the Wii common key (see undevlib.retail.key_files)."""
         return list(dict.fromkeys(undev.retail_key_dirs(path, self.games_folder()) + self.search_dirs()))
+
+    def ask_rvm_password(self, path, why="password"):
+        """Ask for a password-protected master's password; remembered for this session.
+        Returns True if one was entered."""
+        return ask_rvm_password(self, path, why)
 
     def key_files(self, path=None):
         """Candidate key files (retail and dev common keys) for a disc at `path`."""

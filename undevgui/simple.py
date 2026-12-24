@@ -130,6 +130,7 @@ class SimpleWindow(QMainWindow):
         v.addWidget(self.logw, 1)
 
         self.timer = QTimer(self); self.timer.setInterval(250); self.timer.timeout.connect(self.tick)
+        undev.RVM_TABLE_DIRS[:] = self.search_dirs()
         self.fill_recent()
         self.log("undev %s (simple window)" % undev.UNDEV_VERSION)
         self.refresh()
@@ -180,7 +181,10 @@ class SimpleWindow(QMainWindow):
     def check_disc(self, p):
         """None if the disc can be served, else why not."""
         from undevlib.discbuild import image_info
+        from .app import ask_rvm_password
         info = image_info(p)
+        while info.get("locked") in ("password", "wrong") and ask_rvm_password(self, p, info["locked"]):
+            info = image_info(p)
         if info.get("error"):
             return "Can't read %s: %s" % (os.path.basename(p), info["error"])
         if not (info.get("wii") or info.get("gamecube")):

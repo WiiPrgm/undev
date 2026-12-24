@@ -66,18 +66,19 @@ def find_odem(path):
     return None
 
 
-def load_pe(data):
+def load_pe(data, base=None):
     """[(virtual address, bytes)] for the headers and each section, and the image size."""
+    base = BASE if base is None else base
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     nsec = struct.unpack_from("<H", data, pe + 6)[0]
     opt = struct.unpack_from("<H", data, pe + 20)[0]
     size_img = struct.unpack_from("<I", data, pe + 24 + 56)[0]
     hdr_size = struct.unpack_from("<I", data, pe + 24 + 60)[0]
-    out = [(BASE, data[:hdr_size])]
+    out = [(base, data[:hdr_size])]
     for i in range(nsec):
         s = pe + 24 + opt + 40 * i
         vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
-        out.append((BASE + va, data[rptr:rptr + min(rsize, vsize or rsize)]))
+        out.append((base + va, data[rptr:rptr + min(rsize, vsize or rsize)]))
     return out, size_img
 
 

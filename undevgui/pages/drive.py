@@ -159,6 +159,8 @@ class DrivePage(Page):
     def _inspected(self, info):
         if info.get("path") != self.path():
             return
+        if info.get("locked") in ("password", "wrong") and self.win.ask_rvm_password(info["path"], info["locked"]):
+            return self._picked(self.combo.currentIndex())    # try again with it
         self.info, self.filemap = info, info.pop("_filemap", None)
         if info.get("error"):
             self.set_info([("Problem", info["error"])])

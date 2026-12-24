@@ -18,7 +18,8 @@ class SettingsPage(Page):
         c.lay.addWidget(section("Folders"))
         f = QFormLayout(); f.setSpacing(12); f.setHorizontalSpacing(18)
         self.ndev = PathRow("Automatic: undev's folder, then the folder above it", mode="dir",
-                            on_change=lambda v: self._set("paths/ndev", v, rescan=True))
+                            on_change=lambda v: (self._set("paths/ndev", v, rescan=True),
+                                                 undev.RVM_TABLE_DIRS.__setitem__(slice(None), self.win.search_dirs())))
         self.ndev.set(win.setting("paths/ndev", ""))
         self.games = PathRow("undev's folder (default): %s" % undev.SCRIPT_DIR, mode="dir",
                              on_change=lambda v: self.win.set_games_folder(v))

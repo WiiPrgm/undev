@@ -106,6 +106,9 @@ class LibraryPage(Page):
         served = self.win.last_served().get(os.path.normcase(os.path.abspath(g["path"])))
         if info is None:
             return ["reading…", "", SHORT[g["kind"]], "", human(g["bytes"]), library.ago(served), short_name(g)], None
+        if info.get("locked") in ("password", "wrong"):
+            return ["(password-protected)", "", SHORT[g["kind"]], "password", human(g["bytes"]), library.ago(served),
+                    short_name(g)], None
         if info.get("error"):
             return [info["error"][:60], "", SHORT[g["kind"]], "", human(g["bytes"]), library.ago(served), short_name(g)], "bad"
         signed = {"debug (dev)": "dev", "retail": "retail"}.get(info.get("signed"), info.get("signed") or "–")
@@ -117,7 +120,8 @@ class LibraryPage(Page):
             signed = "GameCube"
         size = info.get("bytes") if g["kind"] in (".dlf", "folder") else g["bytes"]
         tone = "warn" if info.get("retail") else ("muted" if g["kind"] == "folder" else None)
-        title = info.get("title") or ("(not a Wii disc)" if not (info.get("wii") or info.get("gamecube"))
+        title = info.get("title") or ("(password-protected)" if info.get("locked") else
+                                      "(not a Wii disc)" if not (info.get("wii") or info.get("gamecube"))
                                       and g["kind"] != "folder" else "")
         return [title, info.get("game_id") or "", SHORT[g["kind"]], signed, human(size),
                 library.ago(served), short_name(g)], tone
@@ -224,7 +228,9 @@ class LibraryPage(Page):
                          if info.get("audio_streaming") else "no"))
         served = self.win.last_served().get(os.path.normcase(os.path.abspath(g["path"])))
         rows.append(("Last served", library.ago(served)))
-        if info.get("error"):
+        if info.get("locked") in ("password", "wrong"):
+            rows.append(("Password", "made with makervm -e: undev asks for the password when you serve it"))
+        elif info.get("error"):
             rows.append(("Problem", info["error"]))
         for n in info.get("notes", []):
             rows.append(("Note", n))

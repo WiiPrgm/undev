@@ -653,6 +653,12 @@ def image_info(path):
         img = undev.open_image(path)
     except Exception as e:
         info["error"] = str(e)
+        reason = getattr(e, "reason", None)
+        if reason:                                  # a password-protected master (rvmcrypt.RvmLocked)
+            ext = os.path.splitext(path)[1].lower()
+            info["locked"] = reason
+            info["type"] = "Master image (%s), password-protected" % ext
+            info["notes"] = [str(e)[0].upper() + str(e)[1:] + "."]
         return info
     info["kind"] = type(img).__name__.replace("Image", "")
     ext = os.path.splitext(path)[1].lower()
@@ -697,14 +703,18 @@ def image_info(path):
         elif sa.get("signed") == "debug (dev)":
             notes.append("Dev-signed: serves as-is, no re-signing needed.")
         if ext == ".rvm":
-            notes.append("RVT-R master: served after its 0x8000-byte header. A password-protected "
-                         ".rvm (makervm -e) isn't supported.")
+            notes.append("RVT-R master: served after its 0x8000-byte header.")
         if info["encryption"] and not info["retail"] and type(img).__name__ not in ("RpfImage", "DlfImage"):
             notes.append("Encrypted game partition: serves as it is (the console decrypts it). For its file "
                          "names in the Disc access monitor, undev needs the dev common key: keys.bin from a "
                          "BootMii backup of your NDEV's NAND, saved as debug_common_key.bin next to undev (or "
                          "set in Settings).")
         info["notes"] = notes
+    if getattr(img, "plain", None) is not None:
+        info.setdefault("notes", []).append(
+            "Password-protected master (makervm -e), unlocked: undev unscrambles its first 128 KiB as it "
+            "reads it, so it serves like any other.")
+        info["type"] += ", password-protected"
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
             pd, sh = info["fs_base"], info["fs_shift"]

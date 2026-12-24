@@ -26,11 +26,15 @@ WII_MAGIC, GC_MAGIC = b"\x5d\x1c\x9e\xa3", b"\xc2\x33\x9f\x3d"
 
 
 def disc_type(path):
-    """'wii', 'gc' or None for an .iso/.gcm/.wbfs, so a PC's install ISO isn't listed. Looks
-    for the disc magic at the start and after a 0x8000-byte master header (.gcm)."""
+    """'wii', 'gc', 'locked' (a password-protected master) or None for an .iso/.gcm/.wbfs, so
+    a PC's install ISO isn't listed. Looks for the disc magic at the start and after a
+    0x8000-byte master header (.gcm)."""
+    locked = False
     try:
         with open(path, "rb") as f:
-            heads = [f.read(0x20)]
+            first = f.read(0x850)
+            locked = path.lower().endswith(".gcm") and len(first) > 0x846 and first[0x846] != 0
+            heads = [first[:0x20]]
             if heads[0][:4] == b"WBFS":
                 f.seek(1 << heads[0][8] if 9 <= heads[0][8] <= 16 else 0x200)
                 heads = [f.read(0x20)]
@@ -44,7 +48,7 @@ def disc_type(path):
             return "wii"
         if len(h) == 0x20 and h[0x1C:0x20] == GC_MAGIC:
             return "gc"
-    return None
+    return "locked" if locked else None
 
 
 

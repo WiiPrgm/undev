@@ -153,6 +153,14 @@ Nintendo's own `.rpf` files with it gives **byte-identical** output.
 - **`.rvm`/`.gcm`**: master images; served after their 0x8000-byte header, like ODEM.
   undev checks where the disc header actually is, so a raw `.gcm` (what Dolphin and
   most dumpers write) is served from its first byte instead.
+- **Password-protected `.rvm`/`.gcm`** (made with `makervm -e <password>`): undev asks for
+  the password (the window prompts; on the command line, `serve` and `inspect` take
+  `--password`) and serves them like any other. ODEM can't: it sends the scrambled bytes.
+  makervm scrambles only the first 128 KiB of the disc, in 256-byte units, with the
+  password and a table inside the SDK's makervm.dll; undev reads that table from
+  makervm.dll in your Revolution SDK (next to undev, in the NDEV folder, or wherever
+  `REVOLUTION_SDK_ROOT` points), so nothing of Nintendo's is part of undev. Passwords
+  are kept for the session only, never saved.
 
 ### GameCube discs
 
@@ -327,3 +335,8 @@ after every step the bytes sent and how they were split, the errors, the drive s
 head position and the cache (its range, ring positions, read-ahead flag and contents).
 ODEM.exe is read from your NDEV folder's installer; nothing of Nintendo's is part of
 undev. `--steps` and `--seeds` make it run longer.
+
+`python3 test_rvm_password.py [NDEV-FOLDER]` checks password-protected masters: with a
+made-up table on its own, and, given the folder with your Revolution SDK, with the real
+table from makervm.dll, plus running makervm.dll's own decoder (in Unicorn) on files undev
+scrambled.
