@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,6 +48,43 @@ def wait(cond, sec=5.0):
     return cond()
 
 
+class LockedFake(tm.FakeDIBridge):
+    """The DI bridge model, safe to drive from this thread while the hub's drive loop runs in
+    another (its registers are read-modify-write, unlike the real bridge's)."""
+
+    def __init__(self):
+        super().__init__()
+        self.mu = threading.RLock()
+
+    def write(self, *a, **k):
+        with self.mu:
+            return super().write(*a, **k)
+
+    def read(self, *a, **k):
+        with self.mu:
+            return super().read(*a, **k)
+
+    def ctrl_transfer(self, *a, **k):
+        with self.mu:
+            return super().ctrl_transfer(*a, **k)
+
+    def console_command(self, cmd12):
+        with self.mu:
+            super().console_command(cmd12)
+
+    def console_reset(self):
+        with self.mu:
+            super().console_reset()
+
+    def take(self, n):
+        with self.mu:
+            return super().take(n)
+
+    def clear_fifo(self):
+        with self.mu:
+            self.fifo.clear()
+
+
 class FakeNdev:
     def __init__(self, fake):
         self.fake, self.resets, self.boots = fake, [], 0
@@ -71,7 +109,7 @@ class FakeNdev:
 
 def console_read(fake, off, n, disc_id=False):
     """The console reads n bytes at off (or the disc ID); returns what the drive sends."""
-    fake.fifo.clear()
+    fake.clear_fifo()
     fake.console_command(tm.cmd(0xA8, off, n, sub=0x40 if disc_id else 0))
     if not wait(lambda: len(fake.fifo) >= n, 10):
         return None
@@ -93,7 +131,7 @@ def main():
         rpf_img = undev.open_image(rpf)
         local, disc = tm.big_disc(size=0x400000)
 
-        fake = tm.FakeDIBridge()
+        fake = LockedFake()
         nd = FakeNdev(fake)
         h = hub.Hub(games, nd, name="Test hub", password="pw-123", port=0, host="127.0.0.1",
                     version=undev.UNDEV_VERSION, out=lines.append)
