@@ -23,14 +23,15 @@ sidebar does the same later.
 | NDEV | The three USB chips, both FPGAs, serial number, hardware revision; Boot, Reload FPGAs, Reset console |
 | Game library | Every .rpf, .rvm, .dlf, Wii .iso/.wbfs and GameCube .iso/.gcm in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
 | Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads, read speed and the file being read; drive controls: eject/load, change disc, disc errors, pause, real drive speed (see below) |
+| Disc access monitor | Every read, seek and audio-stream block while a disc is served: the file it's in, the offset in that file, how long it took, whether it came from the read-ahead cache, and the error if it failed; a per-file summary (reads, data, first and last read); a map of where on the disc the reads go; a filter; Export CSV… (see below) |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, DI FPGA bitstream, boot on start, reset after loading |
 | Log | Everything undev did |
 
-The sidebar also has **proposed** pages (disc access monitor, network hub). They're mockups with sample data, so you can approve or reject
-the ideas; `--no-mockups` or Settings hides them.
+The sidebar also has a **proposed** page (network hub). It's a mockup with sample data, so you can approve or reject
+the idea; `--no-mockups` or Settings hides it.
 
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
 administrator rights), `--no-mockups`.
@@ -229,7 +230,34 @@ returns to the console is logged by name, e.g. `drive error 052100 (Read at 0x1F
 - **Real drive speed**: reads take as long as on a real drive: 3 MiB/s plus seek time
   (about 40 ms per GB the head travels, 186 ms across a single-layer disc), ODEM's
   transfer-rate model. It only slows undev down if undev is faster than that: the Data
-  sent tile shows undev's own read speed.
+  sent tile shows undev's own read speed. As in ODEM, the head position is only tracked
+  while this is on.
+
+### Read-ahead cache
+
+undev keeps ODEM's read-ahead cache: a 1 MiB ring of 32 KiB disc blocks. A read takes
+what the ring already holds and reads the rest from the disc image a block at a time;
+while the console is idle after a read that stopped part-way through a block, the drive
+reads ahead until the ring is full. Like ODEM:
+
+- Data sent from the cache isn't held by **Pause** and isn't failed by an open cover; those
+  only apply when the drive has to read the disc. **Retry** errors empty the cache, so every
+  read still fails.
+- A read that ends exactly at the end of the cached data doesn't start a read-ahead (an
+  ODEM quirk: Wii games mostly read whole 32 KiB clusters, so they rarely trigger it).
+- A drive reset, the Offset command and a disc change empty it.
+
+The Disc access monitor shows which reads came from the cache.
+
+### Disc access monitor
+
+While a disc is served, the monitor page lists every read as the console makes it, with
+the file it falls in (or boot.bin, the apploader, main.dol, the FST, the disc header…),
+the offset inside that file, how long it took, and whether it came from the cache. The
+Files tab adds it up per file (sortable), the map shows where on the disc the reads go
+(long empty stretches are left out, so a dev disc's system area and its files both show;
+hover for the file at a spot), and Export CSV… saves the whole list. It starts afresh each
+time a disc is served; Freeze view stops the display without losing reads.
 
 ## Debug output (experimental)
 
@@ -272,10 +300,20 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
 `python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge,
 including eject/load, disc changes, disc errors, pause, real drive speed and streaming
 audio (the decoder against an independent reference and a test tone, and the whole
-AudioStream / RequestAudioStatus / AudioBufferConfig flow), plus GameCube images.
+AudioStream / RequestAudioStatus / AudioBufferConfig flow), the read-ahead cache
+(including 1,500 random reads checked byte for byte), GameCube images and the disc map.
 `python3 test_discbuild.py` builds, packs, unpacks and reads discs made from synthetic
 data. `python3 test_retail.py` turns that game into a fake retail disc (made-up key,
 encrypted partition, as an .iso and a split .wbfs) and checks that converting it gives the
 same .rpf byte for byte. None of these need the NDEV or any Nintendo files. `python3 test_exi_console.py` runs
 EXI TO USB's patched UART code in a small 8051 emulator and reads it back the way undev
 does on hardware; it needs your NDEV folder (for the original program).
+
+`python3 test_odem_diff.py NDEV-FOLDER` checks undev's reads against ODEM.exe itself: it
+runs ODEM's read command, data pump and read-ahead (its own machine code, in the Unicorn
+x86 emulator; `pip install unicorn`) next to undev's, on random sequences of reads, idle
+time, disc errors, cover changes, transfer-rate changes and Offset commands, and compares
+after every step the bytes sent and how they were split, the errors, the drive state, the
+head position and the cache (its range, ring positions, read-ahead flag and contents).
+ODEM.exe is read from your NDEV folder's installer; nothing of Nintendo's is part of
+undev. `--steps` and `--seeds` make it run longer.

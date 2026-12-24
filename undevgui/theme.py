@@ -31,10 +31,10 @@ QPushButton:disabled {{ color: #6B7380; }}
 QPushButton#Primary {{ background: {ACCENT}; color: #0B1220; border: 0; font-weight: 600; }}
 QPushButton#Primary:disabled {{ background: #2A3A55; color: #8A98AD; }}
 QPushButton#Danger {{ color: {DANGER}; border-color: #5A2A2A; }}
-QTableWidget {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; gridline-color: {ROWLINE};
+QTableWidget, QTableView {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; gridline-color: {ROWLINE};
                font-family: "JetBrains Mono", Consolas, Menlo, monospace; selection-background-color: #1C2430; selection-color: {TEXT}; }}
 QHeaderView::section {{ background: {PANEL}; color: {MUTED}; border: 0; border-bottom: 1px solid {BORDER}; padding: 8px 10px; font-weight: 600; }}
-QTableWidget::item {{ padding: 6px; border-bottom: 1px solid {ROWLINE}; }}
+QTableWidget::item, QTableView::item {{ padding: 6px; border-bottom: 1px solid {ROWLINE}; }}
 QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QListWidget {{ background: {BG}; border: 1px solid #343D4A; border-radius: 8px; padding: 6px 8px; }}
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ color: #6B7380; }}
 QPlainTextEdit#Log {{ font-family: "JetBrains Mono", Consolas, Menlo, monospace; font-size: 12px; }}

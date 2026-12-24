@@ -138,7 +138,7 @@ def run_until_idle(emu, limit=200):
     raise AssertionError("emulator never went idle")
 
 
-def main():
+def install_usb_stub():
     # stub pyusb's util module so claim_interface etc. are no-ops
     class _Util:
         @staticmethod
@@ -157,6 +157,10 @@ def main():
         core = _Core
 
     nt._usb = lambda: _USB
+
+
+def main():
+    install_usb_stub()
 
     disc = bytearray(0x40000)
     disc[0:6] = b"RABAZZ"                    # game code + maker
@@ -208,8 +212,9 @@ def main():
     assert emu.last_error == nt.E_LBA_OUT_OF_RANGE
     assert not fake.regs[nt.DI_CONTROL] & 0x04, "ERROR line should be asserted (bit2 low)"
 
-    test_drive_controls(tmp.name, disc)
     os.unlink(tmp.name)
+    test_drive_controls()
+    test_read_cache()
     test_dtk_decoder()
     test_streaming()
     test_gamecube_images()
@@ -221,9 +226,25 @@ def cmd(op, off=0, length=0x20, sub=0):
     return bytes([op, 0, 0, sub]) + struct.pack(">II", off >> 2, length)
 
 
-def test_drive_controls(path, disc):
+FAR = 0x300000         # well past the 1 MiB the read-ahead cache holds after the disc ID
+
+
+def big_disc(size=0x800000, seed=11):
+    """A 'RABAZZ' Wii disc with random contents, so every byte read can be checked."""
+    import random
+    d = bytearray(random.Random(seed).getrandbits(8 * size).to_bytes(size, "little"))
+    d[0:6] = b"RABAZZ"
+    d[0x18:0x1C] = b"\x5d\x1c\x9e\xa3"
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".iso")
+    tmp.write(d)
+    tmp.close()
+    return tmp.name, d
+
+
+def test_drive_controls():
     """ODEM's controls: eject/load, disc swap, error emulation, pause, real speed, error names."""
     import time
+    path, disc = big_disc()
     lines = []
     fake = FakeDIBridge()
     di = nt.DIBridge(fake)
@@ -279,8 +300,8 @@ def test_drive_controls(path, disc):
     wait_cover(); boot()
     assert emu.state == nt.ST_READY
 
-    # eject during a read: the transfer stops with "operator medium removal request"
-    fake.console_command(cmd(0xA8, 0x8000, 0x18000)); emu.poll_once()       # dispatch only
+    # eject during a read of data that isn't cached: "operator medium removal request"
+    fake.console_command(cmd(0xA8, FAR, 0x18000)); emu.poll_once()          # dispatch only
     assert emu.pending is not None
     emu.eject_load(); run_until_idle(emu)
     assert emu.last_error == nt.E_MEDIUM_REMOVAL_REQ and emu.pending is None
@@ -297,7 +318,7 @@ def test_drive_controls(path, disc):
     print("swap: new disc's ID after the cover closes")
 
     # disc error emulation
-    emu.set_error_mode("retry")
+    emu.set_error_mode("retry")                 # (it empties the cache, so even cached data fails)
     fake.console_command(cmd(0xA8, 0x8000, 0x8000)); run_until_idle(emu)
     assert emu.last_error == nt.E_UNRECOVERED_READ and not fake.take(0x8000)
     emu.set_error_mode("fatal")
@@ -312,10 +333,10 @@ def test_drive_controls(path, disc):
 
     # pause: the data waits until it's released
     emu.set_paused(True)
-    fake.console_command(cmd(0xA8, 0x8000, 0x8000)); run_until_idle(emu)
+    fake.console_command(cmd(0xA8, FAR, 0x8000)); run_until_idle(emu)
     assert emu.pending is not None and not fake.fifo, "paused: no data yet"
     emu.set_paused(False); run_until_idle(emu)
-    assert fake.take(0x8000) == bytes(disc[0x8000:0x10000])
+    assert fake.take(0x8000) == bytes(disc[FAR:FAR + 0x8000])
     print("pause: data held until released")
 
     # real drive speed: 3 MiB/s plus seek time
@@ -333,13 +354,124 @@ def test_drive_controls(path, disc):
     # named errors, with repeats collapsed
     del lines[:]
     for _ in range(5):
-        fake.console_command(cmd(0xA8, 0x100000)); run_until_idle(emu)
+        fake.console_command(cmd(0xA8, 0x1000000)); run_until_idle(emu)
     fake.console_command(cmd(0xA8, 0x8000, 0x20, 0x3F)); run_until_idle(emu)    # invalid field
     errs = [l for l in lines if "drive error" in l or "same error" in l]
-    assert errs[0].startswith("drive error 052100 (Read at 0x100000, 0x20 bytes): logical block address out of range"), errs
+    assert errs[0].startswith("drive error 052100 (Read at 0x1000000, 0x20 bytes): logical block address out of range"), errs
     assert errs[1] == "  (the same error 4 more times)" and errs[2].startswith("drive error 052400"), errs
     print("error log:", errs[0])
+    os.unlink(path)
     print("drive control checks passed")
+
+
+def test_read_cache():
+    """ODEM's read-ahead cache: what it keeps, when it reads ahead, and what it changes."""
+    import random
+    path, disc = big_disc()
+    fake = FakeDIBridge()
+    di = nt.DIBridge(fake)
+    di.open()
+    emu = nt.DriveEmulator(di, nt.DiscImage(path), loaded=True, out=lambda *a: None)
+    emu.cover_time = 0.05
+    emu.start()
+    c = emu.cache
+    B = nt.CACHE_BLOCK
+
+    def read(off, n, sub=0):
+        fake.console_command(cmd(0xA8, off, n, sub)); run_until_idle(emu)
+        return fake.take(n)
+
+    fake.console_reset(); run_until_idle(emu)
+    assert read(0, 0x20, 0x40) == bytes(disc[:0x20])
+    # the ID read stopped part-way through block 0, so the drive read ahead while idle,
+    # until the ring was full up to the block before the one read from: 31 blocks
+    assert c.start == 0 and c.end == 31 * B and c.wr == 31 * B and c.prefetch and not c.room_ahead()
+    fetched, hits = emu.cache_fetched, emu.cache_hits
+    fake.console_command(cmd(0xA8, 0x8000, 0x18000)); emu.poll_once()        # the command
+    while emu.pending is not None:
+        emu.poll_once()                                                      # its data
+    assert fake.take(0x18000) == bytes(disc[0x8000:0x20000])
+    assert emu.cache_fetched == fetched and emu.cache_hits == hits + 0x18000, "all from memory"
+    assert c.start == B, "blocks before the read's are dropped"
+    run_until_idle(emu)
+    # the ring fills again up to the block before the reader: 32 blocks from 0x18000
+    assert c.start == 0x18000 and c.end == 0x18000 + nt.CACHE_RING and emu.cache_fetched == fetched + 4 * B
+    print("cache: the disc ID read fills 31 blocks ahead; a later read comes from memory, "
+          "and reading ahead carries on behind it")
+
+    # cached data ignores the cover and Pause (ODEM checks them only when it reads the disc)
+    fake.console_command(cmd(0xA8, 0x40000, 0x10000)); emu.poll_once()
+    emu.set_paused(True); emu.eject_load()
+    run_until_idle(emu)
+    assert emu.last_error == 0 and fake.take(0x10000) == bytes(disc[0x40000:0x50000])
+    emu.set_paused(False)
+    end = time.monotonic() + 2
+    while emu.cover_phase == 3 and time.monotonic() < end:
+        time.sleep(0.01); emu.poll_once()
+    emu.eject_load()
+    while emu.cover_phase != 0 and time.monotonic() < end + 2:
+        time.sleep(0.01); emu.poll_once()
+    fake.console_reset(); run_until_idle(emu)
+    assert c.start == c.end == 0, "a drive reset empties the cache"
+    read(0, 0x20, 0x40)
+    print("cache: a cached read finishes even with Pause on and the cover opening; reset empties it")
+
+    # ODEM's quirk: a read that ends exactly at the end of the cached data doesn't read ahead
+    fetched = emu.cache_fetched
+    assert read(FAR, B) == bytes(disc[FAR:FAR + B])
+    assert c.start == FAR and c.end == FAR + B and emu.cache_fetched == fetched + B and c.prefetch
+    assert not c.room_ahead() and not emu.prefetch()
+    # one that ends part-way through a block does
+    assert read(FAR + B, 0x100) == bytes(disc[FAR + B:FAR + B + 0x100])
+    assert c.end == FAR + 32 * B, "fills the ring up to the block before the one last read"
+    print("cache: no read-ahead after a read ending on the cached data's end (ODEM's quirk)")
+
+    # Offset (0xD9) empties it; reads past the end of the disc get zeros and 'end of user area'
+    fake.console_command(bytes([0xD9, 0, 0, 0]) + bytes(8)); run_until_idle(emu); fake.take(4)
+    assert c.start == c.end == 0 and not c.prefetch
+    size = len(disc)
+    got = read(size - 0x40, 0x80)
+    assert got == bytes(disc[-0x40:]) and emu.last_error == nt.E_END_OF_USER_AREA, "the data, then the error"
+    # an image that ends part-way through a block: the rest of that block is zeros
+    with open(path, "r+b") as f:
+        f.truncate(size - 0x100)
+    emu2 = nt.DriveEmulator(di, nt.DiscImage(path), loaded=True, out=lambda *a: None)
+    emu2.state = nt.ST_READY
+    fake.console_command(cmd(0xA8, size - 0x200, 0x200)); run_until_idle(emu2)
+    assert fake.take(0x200) == bytes(disc[size - 0x200:size - 0x100]) + bytes(0x100)
+    assert emu2.last_error == nt.E_END_OF_USER_AREA
+    with open(path, "r+b") as f:
+        f.write(disc)
+    print("cache: Offset empties it; past the end of the disc: 'end of user area' (zeros to the block's end)")
+
+    # random reads, with idle time in between (read-ahead) and long runs (the ring wraps)
+    rnd = random.Random(5)
+    n_reads = n_bytes = 0
+    for i in range(1500):
+        if rnd.random() < 0.3 and c.end:                     # near the cached data
+            off = min(max(0, c.start + rnd.randrange(-0x20000, 0x120000)), size - 0x20) & ~3
+        else:
+            off = rnd.randrange(0, size - 0x10) & ~3
+        n = rnd.choice((0x20, 0x40, 0x7FE0, 0x8000, 0x8020, 0x10000, 0x48000, 0x120000, rnd.randrange(1, 0x2000) * 0x20))
+        n = min(n, (size - off) & ~0x1F) or 0x20
+        got = read(off, n)
+        assert emu.last_error == 0, (i, hex(off), hex(n), hex(emu.last_error))
+        assert got == bytes(disc[off:off + n]), (i, hex(off), hex(n))
+        n_reads += 1; n_bytes += n
+        for _ in range(rnd.choice((0, 0, 1, 5, 40))):        # idle: read-ahead runs
+            emu.poll_once()
+        assert 0 <= c.end - c.start <= nt.CACHE_RING and c.rd < nt.CACHE_RING and c.wr < nt.CACHE_RING
+    print("cache: %d random reads (%.0f MB) all match the disc; %.0f%% of the data came from the cache"
+          % (n_reads, n_bytes / 1e6, 100.0 * emu.cache_hits / max(1, emu.cache_hits + emu.cache_fetched)))
+
+    # the access log the GUI's monitor shows
+    emu.access.clear()
+    read(0x200000, 0x8000)
+    fake.console_command(cmd(0xAB, 0x400000, 0)); run_until_idle(emu); fake.take(4)
+    kinds = [(a[1], a[2], a[3]) for a in emu.access]
+    assert kinds == [("read", 0x200000, 0x8000), ("seek", 0x400000, 0)], kinds
+    os.unlink(path)
+    print("read cache checks passed")
 
 
 
@@ -708,6 +840,20 @@ def test_rpf():
 
     flist, _ = img.fst_files()
     assert [p for _, _, p in flist] == ["data/a.bin", "b.bin"], flist
+    # the disc map (monitor and Disc drive pages): files, system areas, spans across them
+    from undevlib.discbuild import disc_map
+    m = disc_map(img)
+    assert m.part == PDATA and not m.hashed and m.files == 2, (m.part, m.files, m.note)
+    assert m.lookup(0x10) == ("disc header", "system", 0x10)
+    assert m.lookup(PDATA + 0x20) == ("boot.bin", "system", 0x20)
+    assert m.lookup(PDATA + a_off + 5) == ("data/a.bin", "file", 5)
+    assert m.spans(PDATA + a_off + len(a) - 4, 12) == [("data/a.bin", "file", len(a) - 4, 4)]
+    from undevlib.discbuild import MapAxis
+    ax = MapAxis.from_map(m, img.size)
+    assert len(ax.segs) >= 2 and ax.segs[0][0] == 0, ax.segs     # system area, a break, the files
+    f = ax.frac(PDATA + a_off)
+    assert 0 < f < 1 and ax.offset(f) - (PDATA + a_off) < img.size // 1000
+    assert isinstance(ax.offset((ax.segs[0][3] + ax.segs[1][2]) / 2), tuple), "a break is an empty stretch"
     problems, count = img.verify()
     assert not problems and count == 2, problems
 

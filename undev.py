@@ -195,7 +195,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.8"
+UNDEV_VERSION = "2026-12-23.9"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1790,6 +1790,87 @@ class AIWriter:
         return False
 
 
+CACHE_RING = 0x100000       # ODEM's read-ahead cache: 1 MiB
+CACHE_BLOCK = 0x8000
+
+
+class ReadCache:
+    """ODEM's read-ahead cache: a 1 MiB ring holding a run of 32 KiB disc blocks.
+
+    The drive fills it a block at a time when a read needs data it doesn't hold, and,
+    while the console is idle, reads ahead after a read that stopped part-way through a
+    block. Data already in the ring is sent without touching the disc, so it isn't held
+    by Pause or failed by disc errors (ODEM empties the cache while retry errors are on).
+    Field names follow ODEM's: start/end are the disc range held ([start, end), 0x208 and
+    0x200), rd/wr the ring offsets of start and end (0x214, 0x210), last the ring offset
+    just after the data last sent (0x218), and prefetch is ODEM's read-ahead flag (0x21c)."""
+
+    def __init__(self):
+        self.ring = bytearray(CACHE_RING)
+        self.last = 0
+        self.clear()
+
+    def clear(self):
+        """What a drive reset and 0xD9 Offset do (they leave `last` as it was)."""
+        self.clear_range()
+        self.prefetch = False
+
+    def clear_range(self):
+        """What ODEM's loop does while retry errors are on."""
+        self.start = self.end = 0
+        self.rd = self.wr = 0
+
+    def holds(self, addr):
+        return self.start <= addr < self.end
+
+    def on_read(self, addr):
+        """A read command: keep the cache if it holds addr (dropping the blocks before
+        addr's), else start an empty cache at addr's block."""
+        blk = addr & ~(CACHE_BLOCK - 1)
+        if self.holds(addr):
+            if blk != self.start:
+                self.rd = (self.rd + blk - self.start) % CACHE_RING
+                self.start = blk
+            return True
+        self.rd = self.wr = 0
+        self.start = self.end = blk
+        return False
+
+    def fetch(self, img):
+        """Read the disc block at self.end into the ring. Returns the bytes read."""
+        data, ok = img.read(self.end, CACHE_BLOCK)
+        n = CACHE_BLOCK if ok else max(0, min(CACHE_BLOCK, img.size - self.end))
+        self.ring[self.wr:self.wr + n] = data[:n]
+        if self.rd == self.wr and self.start != self.end:   # full: drop the oldest block
+            self.start += CACHE_BLOCK
+            self.rd += CACHE_BLOCK
+            if self.rd >= CACHE_RING:
+                self.rd = 0
+        self.end += n
+        self.wr += n
+        if self.wr >= CACHE_RING:
+            self.wr = 0
+        return n
+
+    def pos(self, addr):
+        """Ring offset of disc address addr (which the cache holds), and how many bytes
+        from there to the end of the cached data."""
+        p = (self.rd - self.start + addr) & 0xFFFFFFFF
+        if p >= CACHE_RING:
+            p -= CACHE_RING
+        avail = self.wr - p if self.wr > p else self.wr - p + CACHE_RING
+        return p, avail
+
+    def room_ahead(self):
+        """ODEM's read-ahead test: False once the ring is full up to the block before the
+        one last read from, and also (ODEM's quirk) when the last read ended exactly at
+        the end of the cached data."""
+        r = self.last & ~(CACHE_BLOCK - 1)
+        if r == self.wr:
+            return False
+        return (r - CACHE_BLOCK if r else CACHE_RING - CACHE_BLOCK) != self.wr
+
+
 # --------------------------------------------------------------------------
 # DI drive emulator (behaviour of ODEM.exe's disc-command thread)
 # --------------------------------------------------------------------------
@@ -1817,8 +1898,15 @@ class DriveEmulator:
         self.paused = False
         self.error_mode = None              # None, "retry" or "fatal"
         self.real_speed = False
-        self.head = 0                       # byte offset after the last read (seek distance)
+        self.head = 0                       # byte offset after the last timed access (seek distance)
         self.deadline = None                # when the current read may complete (real speed)
+        self.cache = ReadCache()
+        self.cache_hits = 0                 # bytes sent from the read-ahead cache, and fetched
+        self.cache_fetched = 0
+        # disc access log for the GUI's monitor: (wall time, kind, offset, length, seconds,
+        # bytes from the cache, error); the GUI pops from the left
+        self.access = collections.deque(maxlen=50000)
+        self._acc = None
         self.read_time = 0.0                # seconds spent on reads, and their bytes, for MB/s
         self.timed_bytes = 0
         self._t_read = None
@@ -1881,6 +1969,8 @@ class DriveEmulator:
         self.audio_lo = 0
         self.playing = False
         self.stream_err = self.stream_done = 0
+        self.cache.clear()
+        self._access_done(-1)               # a read the reset cut off
         d = self.di
         d.di_fifo_clear()
         d.di_fifo_enable(True)
@@ -1942,6 +2032,7 @@ class DriveEmulator:
                 self.img, self.disc_name = self._swap
                 self._swap = None
                 self.head = 0
+                self.cache.clear()
                 self.out("disc changed to %s" % self.disc_name)
                 req = True                          # and close the cover again
             elif not req and (self.cover_phase == 0 or self.cover_dir == 1):
@@ -2041,18 +2132,20 @@ class DriveEmulator:
         elif not st & 0x40:
             d.ack_status(0x40)
             self.on_di_reset()
-        elif self.pending is not None:
-            if self.playing:
-                self.stream_refill()
-            if self.paused:
-                busy = False                # ODEM's Pause: hold the data until it's released
-            elif fifo & 0x40:
-                self.pump()
-        elif not st & 0x80:
-            d.ack_status(0x80)
-            self.dispatch(cmd)
         else:
-            busy = self.playing and self.stream_refill()
+            if self.error_mode == "retry":
+                self.cache.clear_range()    # ODEM: no cached data while retry errors are on
+            if self.pending is not None:
+                busy = bool(fifo & 0x40) and self.pump()
+            elif not st & 0x80:
+                d.ack_status(0x80)
+                self.dispatch(cmd)
+            else:
+                busy = False
+                if self.playing:
+                    busy = self.stream_refill()
+                if self.cache.prefetch:
+                    busy |= self.prefetch()
         if self.ai.queue:
             busy |= self.ai.tick()
         if self.err is not None:
@@ -2090,47 +2183,108 @@ class DriveEmulator:
                 ST_DISC_CHANGED: E_MEDIUM_CHANGED, ST_MOTOR_STOPPED: E_MOTOR_STOPPED,
                 ST_ID_NOT_READ: E_DISC_ID_NOT_READ}.get(self.state)
 
-    # data pump for 0xA8 ------------------------------------------------------
+    # data pump for 0xA8 (ODEM's, with its read-ahead cache) ---------------------
     def pump(self):
+        """Send the next piece of the pending read (up to the end of a 32 KiB block).
+        Returns False if Pause holds it."""
         off, rem, sub = self.pending
-        # ODEM checks these before each block it fetches (and stops the transfer)
-        e = (E_MEDIUM_REMOVAL_REQ if self.state == ST_COVER_OPEN else
-             E_MOTOR_STOPPED if self.state == ST_MOTOR_STOPPED else
-             E_UNRECOVERED_READ if self.error_mode == "retry" else
-             E_MOTOR_STOPPED if self.error_mode == "fatal" else None)
-        if e:
-            self.err = e
-            self.pending = self.deadline = self._t_read = None
-            return
-        chunk = min(rem, 0x8000 - (off & 0x7FFF))
-        data, ok = self.img.read(off, chunk)
-        if ok and rem == chunk and self.deadline is not None:
-            # real drive speed: hold the last 4 bytes until the read is due to finish
-            if len(data) >= 8:
-                self.reply(data[:-4])
-                data = data[-4:]
-            self._wait_until(self.deadline)
-        self.deadline = None if rem == chunk or not ok else self.deadline
-        self.reply(data)
-        off += chunk
-        rem -= chunk
-        if not ok:
+        c = self.cache
+        chunk = min(CACHE_BLOCK - (off & (CACHE_BLOCK - 1)), rem)
+        blk = off & ~(CACHE_BLOCK - 1)
+        cached = True
+        if not c.holds(blk):
+            # not in the cache: ODEM checks these, then reads the block from the disc
+            e = (E_MEDIUM_REMOVAL_REQ if self.state == ST_COVER_OPEN else
+                 E_MOTOR_STOPPED if self.state == ST_MOTOR_STOPPED else
+                 E_UNRECOVERED_READ if self.error_mode == "retry" else
+                 E_MOTOR_STOPPED if self.error_mode == "fatal" else
+                 E_END_OF_USER_AREA if c.end >= self.img.size else None)
+            if e:
+                self.err = e
+                self.pending = self.deadline = self._t_read = None
+                self._access_done(e)
+                return True
+            if self.paused:
+                return False                # ODEM's Pause: hold the read until it's released
+            if c.end != blk:                # (only after the cache was emptied mid-read)
+                c.on_read(blk)
+            n = c.fetch(self.img)
+            c.prefetch = n == CACHE_BLOCK
+            self.cache_fetched += n
+            cached = False
+        p, avail = c.pos(off)
+        timed = self.deadline is not None
+        if avail < chunk:
+            # past the end of the disc: what there is, then zeros
             self.err = E_END_OF_USER_AREA
+            self._send(bytes(c.ring[p:p + avail]), timed)
+            self.reply(bytes(chunk - avail))
             rem = 0
+        else:
+            rem -= chunk
+            self._send(bytes(c.ring[p:p + chunk]), timed and rem == 0)
+        if cached:
+            self.cache_hits += chunk
+            if self._acc:
+                self._acc[4] += chunk
+        c.last = p + chunk
+        off += chunk
         if rem:
             self.pending = [off, rem, sub]
-            return
-        self.pending = None
+            return True
+        self.pending = self.deadline = None
         if self._t_read is not None:
             self.read_time += time.perf_counter() - self._t_read
             self.timed_bytes += self._t_bytes
             self._t_read = None
+        self._access_done(self.err if self.err else 0)
         if self.err in (None, 0) and self.last_error == 0:
             if sub == 1:
                 self.state = ST_READY
                 self.id_just_read = True
             else:
                 self.id_just_read = False
+        return True
+
+    def _send(self, data, hold):
+        """Send read data; with transfer-rate emulation the last 4 bytes wait until the
+        read is due to finish (ODEM)."""
+        if hold:
+            if len(data) >= 8:
+                self.reply(data[:-4])
+                data = data[-4:]
+            self._wait_until(self.deadline)
+            self.deadline = None
+        if data:
+            self.reply(data)
+
+    def prefetch(self):
+        """ODEM's read-ahead, run while the console is idle: one more block into the ring."""
+        c = self.cache
+        if not c.room_ahead():
+            return False
+        if (self.state in (ST_COVER_OPEN, ST_MOTOR_STOPPED) or self.error_mode in ("retry", "fatal")
+                or c.end >= self.img.size):
+            c.prefetch = False
+            return False
+        if self.paused:
+            return False
+        n = c.fetch(self.img)
+        self.cache_fetched += n
+        if n != CACHE_BLOCK:
+            c.prefetch = False
+        return True
+
+    def _access(self, kind, off, length, seconds=0.0, cached=0, err=0):
+        self.access.append((time.time(), kind, off, length, seconds, cached, err))
+
+    def _access_done(self, err):
+        """Log the read that just finished, failed (err) or was cut off by a reset (-1)."""
+        a, self._acc = self._acc, None
+        if a:
+            t, off, length, t0, cached = a
+            self.access.append((t, "read", off, length, time.perf_counter() - t0, cached,
+                                err if err else 0))
 
     # command dispatch ----------------------------------------------------
     def dispatch(self, c):
@@ -2183,12 +2337,16 @@ class DriveEmulator:
             self.err = E_LBA_OUT_OF_RANGE
             return
         self.log("  read %010X len %X sub %d" % (off, length, sub))
-        self.err = 0
-        if self.real_speed:
+        if self.real_speed:                 # ODEM tracks the head only while this is on
             self.deadline = time.perf_counter() + abs(off - self.head) * K_SEEK + length * K_RATE
-        self.head = off + length
+            self.head = off + length
+        self.err = 0
         self._t_read, self._t_bytes = time.perf_counter(), length
         self.pending = [off, length, sub]
+        hit = self.cache.on_read(off)
+        if self.verbose:
+            self.log("  read-ahead cache %s" % ("hit" if hit else "miss"))
+        self._acc = [time.time(), off, length, self._t_read, 0]
         self.reads += 1
         self.bytes_read += length
         self.last_read = (off, length)
@@ -2208,9 +2366,11 @@ class DriveEmulator:
             self.err = E_LBA_OUT_OF_RANGE
             return
         self.err = 0
+        t0 = time.perf_counter()
         if self.real_speed:                # the head moves before the drive answers
-            self._wait_until(time.perf_counter() + abs(off - self.head) * K_SEEK)
-        self.head = off
+            self._wait_until(t0 + abs(off - self.head) * K_SEEK)
+            self.head = off
+        self._access("seek", off, 0, time.perf_counter() - t0)
         self.reply(b"\x00" * 4)
 
     def c_request_error(self, c):
@@ -2243,6 +2403,7 @@ class DriveEmulator:
             return
         self.base = (self.be32(c[4:8]) & 0xFFFF8000) << 2
         self.playing = False                # ODEM stops the stream and empties the audio FIFO
+        self.cache.clear()                  # and the read-ahead cache
         self.di.ai_fifo_enable(False)
         self.di.ai_fifo_clear()
         self.ai.flush()
@@ -2359,6 +2520,7 @@ class DriveEmulator:
         got = STREAM_BLOCK if ok else max(0, min(STREAM_BLOCK, self.img.size - pos))
         self.ai.enqueue(dtk_decode(self.dtk, data[:got]))
         self.stream_blocks += 1
+        self._access("audio", pos, got)
         if got < STREAM_BLOCK:
             return E_END_OF_USER_AREA
         self.stream_pos = pos + STREAM_BLOCK
@@ -2385,6 +2547,7 @@ class DriveEmulator:
             return False
         if (self.audio_lo or 10) * STREAM_UNIT - q < self.audio_hi * STREAM_UNIT:
             return False
+        self.cache.prefetch = False         # ODEM stops reading ahead for a stream block
         e = self.stream_fetch()
         if e in (E_MOTOR_STOPPED, E_UNRECOVERED_READ):
             self.playing, self.stream_err = False, 0x311

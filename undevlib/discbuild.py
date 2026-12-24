@@ -708,3 +708,272 @@ def image_info(path):
         except Exception:
             pass
     return info
+
+
+# =========================================================================== disc map
+class DiscMap:
+    """What is at a disc offset: the disc header, the partition table, the partition's
+    header, boot.bin, bi2.bin, the apploader, main.dol, the FST or a file (with the offset
+    inside it). Used by the GUI's disc access monitor and the Disc drive page.
+
+    `outer` regions are in disc offsets; `inner` ones are in the game partition's own
+    offsets, which start at disc offset `part` and, on a disc with hashing on, skip the
+    0x400 bytes of hashes at the start of every 0x8000-byte cluster."""
+
+    def __init__(self, outer, inner=(), part=None, hashed=False, size=0, note=None):
+        self.outer = sorted(outer)
+        self.inner = sorted(inner)
+        self.part, self.hashed, self.size, self.note = part, hashed, size, note
+        self._os = [r[0] for r in self.outer]
+        self._is = [r[0] for r in self.inner]
+        self.files = sum(1 for r in self.inner if r[3] == "file") + sum(1 for r in self.outer if r[3] == "file")
+
+    @staticmethod
+    def _find(starts, regions, off):
+        import bisect
+        i = bisect.bisect_right(starts, off) - 1
+        if i >= 0 and regions[i][0] <= off < regions[i][1]:
+            return i
+        return None
+
+    def logical(self, off):
+        """Partition offset of disc offset off (None for hashes or outside the partition)."""
+        if self.part is None or off < self.part:
+            return None
+        rel = off - self.part
+        if not self.hashed:
+            return rel
+        c, w = divmod(rel, 0x8000)
+        return None if w < 0x400 else c * 0x7C00 + w - 0x400
+
+    def lookup(self, off):
+        """(name, kind, offset inside it) or None. kind: 'file', 'system' or 'hashes'."""
+        if self.part is not None and off >= self.part and self.inner:
+            lo = self.logical(off)
+            if lo is None:
+                return ("hashes", "hashes", 0)
+            i = self._find(self._is, self.inner, lo)
+            if i is not None:
+                s, e, name, kind = self.inner[i]
+                return (name, kind, lo - s)
+            return None
+        i = self._find(self._os, self.outer, off)
+        if i is not None:
+            s, e, name, kind = self.outer[i]
+            return (name, kind, off - s)
+        return None
+
+    def spans(self, off, n):
+        """[(name, kind, offset inside it, bytes)] for the n bytes at off, in order (only the
+        parts that belong to something)."""
+        out, end = [], off + n
+        while off < end:
+            hit = self.lookup(off)
+            step = self._run(off, end, hit)
+            if hit:
+                if out and out[-1][0] == hit[0] and out[-1][2] + out[-1][3] == hit[2]:
+                    out[-1] = (hit[0], hit[1], out[-1][2], out[-1][3] + step)
+                else:
+                    out.append((hit[0], hit[1], hit[2], step))
+            off += step
+        return out
+
+    def _run(self, off, end, hit):
+        """How far from off the same region (or gap) goes, up to end."""
+        import bisect
+        nxt = end
+        if self.part is not None and off >= self.part and self.inner:
+            rel = off - self.part
+            if self.hashed:
+                c, w = divmod(rel, 0x8000)
+                if w < 0x400:
+                    return min(end, self.part + c * 0x8000 + 0x400) - off
+                nxt = min(nxt, self.part + (c + 1) * 0x8000)
+            lo = self.logical(off)
+            if hit:
+                s, e = self.inner[self._find(self._is, self.inner, lo)][:2]
+                lim = e - lo
+            else:
+                i = bisect.bisect_right(self._is, lo)
+                lim = (self._is[i] - lo) if i < len(self._is) else end - off
+            return max(1, min(nxt - off, lim))
+        if self.part is not None and self.inner:
+            nxt = min(nxt, self.part)
+        if hit:
+            s, e = self.outer[self._find(self._os, self.outer, off)][:2]
+            return max(1, min(nxt, e) - off)
+        i = bisect.bisect_right(self._os, off)
+        lim = self._os[i] if i < len(self._os) else end
+        return max(1, min(nxt, lim) - off)
+
+
+def _dol_size(b):
+    if len(b) < 0x100:
+        return 0x100
+    offs = struct.unpack(">18I", b[0:0x48])
+    sizes = struct.unpack(">18I", b[0x90:0xD8])
+    return max([0x100] + [o + s for o, s in zip(offs, sizes) if o and s])
+
+
+def disc_map(img):
+    """A DiscMap for an open disc image (undev.open_image)."""
+    h = img.read(0, 0x80)[0]
+    size = img.size
+    wii = struct.unpack(">I", h[0x18:0x1C])[0] == WII_MAGIC
+    gc = not wii and struct.unpack(">I", h[0x1C:0x20])[0] == 0xC2339F3D
+    outer, inner = [], []
+    if gc:
+        part, shift, hashed = 0, 0, False
+        read = lambda o, n: img.read(o, n)[0]           # noqa: E731
+    elif wii:
+        outer.append((0, 0x40000, "disc header", "system"))
+        outer.append((0x40000, 0x50000, "partition table", "system"))
+        part = getattr(img, "part_data", None)
+        pofs = None
+        try:
+            t = img.read(0x40000, 0x20)[0]
+            for g in range(4):
+                cnt, tab = struct.unpack(">II", t[8 * g:8 * g + 8])
+                ents = img.read(tab << 2, 8 * min(cnt, 64))[0] if cnt else b""
+                for k in range(0, len(ents), 8):
+                    po, typ = struct.unpack(">II", ents[k:k + 8])
+                    if typ == 0 and pofs is None:
+                        pofs = po << 2
+        except Exception:
+            pofs = None
+        if part is None and pofs is not None:
+            ph = img.read(pofs + 0x2B8, 4)[0]
+            part = pofs + (struct.unpack(">I", ph)[0] << 2) if len(ph) == 4 else None
+        if part is None:
+            part = RCF_SIZE
+        ph_start = pofs if pofs is not None and 0x50000 <= pofs < part else 0x50000
+        if ph_start > 0x50000:
+            outer.append((0x50000, ph_start, "system area", "system"))
+        outer.append((ph_start, part, "partition header (ticket, TMD, hashes)", "system"))
+        linear = type(img).__name__ in ("RpfImage", "DlfImage")
+        if h[0x61] == 0 and not linear:
+            return DiscMap(outer, (), part, False, size, "game partition is encrypted: files can't be shown")
+        hashed = h[0x60] == 0 and not linear
+        shift = 2
+
+        def read(o, n):
+            if not hashed:
+                return img.read(part + o, n)[0]
+            out = bytearray()
+            while n > 0:
+                c, w = divmod(o, 0x7C00)
+                k = min(n, 0x7C00 - w)
+                out += img.read(part + c * 0x8000 + 0x400 + w, k)[0]
+                o, n = o + k, n - k
+            return bytes(out)
+    else:
+        return DiscMap([], (), None, False, size, "not a Wii or GameCube disc")
+    regs = inner if wii else outer
+    try:
+        ents, boot, dol, fst, fsz = read_fst(read, shift)
+        regs.append((0, 0x440, "boot.bin", "system"))
+        regs.append((0x440, 0x2440, "bi2.bin", "system"))
+        ah = read(0x2440, 0x20)
+        asz = 0x20 + struct.unpack(">I", ah[0x14:0x18])[0] + struct.unpack(">I", ah[0x18:0x1C])[0]
+        regs.append((0x2440, 0x2440 + asz, "apploader", "system"))
+        if dol:
+            regs.append((dol, dol + _dol_size(read(dol, 0x100)), "main.dol", "system"))
+        if fst:
+            regs.append((fst, fst + fsz, "fst.bin", "system"))
+        for parts, is_dir, off, n in ents:
+            if not is_dir and n:
+                regs.append((off, off + n, "/".join(parts), "file"))
+    except Exception as e:
+        return DiscMap(outer, inner, part if wii else None, wii and hashed, size, "can't read the file system: %s" % e)
+    # overlapping entries (a file inside main.dol's range, say): keep the first by start
+    def tidy(rs):
+        rs.sort()
+        out = []
+        for r in rs:
+            if out and r[0] < out[-1][1]:
+                if r[3] == "file" and out[-1][3] == "system":
+                    out[-1] = (out[-1][0], r[0], out[-1][2], out[-1][3])
+                    if out[-1][1] <= out[-1][0]:
+                        out.pop()
+                else:
+                    continue
+            out.append(r)
+        return out
+    return DiscMap(tidy(outer), tidy(inner), part if wii else None, wii and hashed, size)
+
+
+class MapAxis:
+    """The map's horizontal axis: the stretches of the disc that hold something, with the
+    long empty ones in between drawn as narrow breaks (a dev disc keeps its system area at
+    the start and its files near the end of a 4 GB disc, with nothing in between)."""
+    BREAK = 0.015            # share of the width per break
+    MIN_SEG = 0.03           # least share a stretch gets
+
+    def __init__(self, size, segments=None):
+        self.size = max(1, size)
+        segs = segments or [(0, self.size)]
+        nb = len(segs) - 1
+        avail = 1.0 - nb * self.BREAK
+        total = float(sum(e - s for s, e in segs)) or 1.0
+        shares = [max(self.MIN_SEG, (e - s) / total) for s, e in segs]
+        k = avail / sum(shares)
+        self.segs, x = [], 0.0
+        for (s, e), sh in zip(segs, shares):
+            self.segs.append((s, e, x, x + sh * k))
+            x += sh * k + self.BREAK
+
+    @classmethod
+    def from_map(cls, m, size):
+        iv = [(r[0], r[1]) for r in m.outer]
+        for r in m.inner:
+            iv.append((m.part + cls._disc(m, r[0]), m.part + cls._disc(m, r[1])))
+        iv = sorted((max(0, a), min(size, b)) for a, b in iv if b > a)
+        if not iv:
+            return cls(size)
+        used = sum(b - a for a, b in iv)
+        gap = max(4 << 20, used // 50)
+        merged = [list(iv[0])]
+        for a, b in iv[1:]:
+            if a - merged[-1][1] <= gap:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        if merged[0][0] <= gap:
+            merged[0][0] = 0
+        return cls(size, [tuple(x) for x in merged])
+
+    @staticmethod
+    def _disc(m, lo):
+        if not m.hashed:
+            return lo
+        c, w = divmod(lo, 0x7C00)
+        return c * 0x8000 + 0x400 + w
+
+    def frac(self, off):
+        """Position (0..1) of a disc offset; offsets in a break sit in its middle."""
+        for i, (s, e, x0, x1) in enumerate(self.segs):
+            if off < s:
+                return x0 - self.BREAK / 2 if i else x0
+            if off < e:
+                return x0 + (x1 - x0) * (off - s) / (e - s)
+        return self.segs[-1][3]
+
+    def spans(self, off, n):
+        """[(x0, x1, bytes)] for the parts of off..off+n that are on the axis."""
+        out, end = [], off + n
+        for s, e, x0, x1 in self.segs:
+            a, b = max(off, s), min(end, e)
+            if a < b:
+                out.append((x0 + (x1 - x0) * (a - s) / (e - s), x0 + (x1 - x0) * (b - s) / (e - s), b - a))
+        return out
+
+    def offset(self, f):
+        """Disc offset at position f, or (gap start, gap end) for a break."""
+        prev = None
+        for s, e, x0, x1 in self.segs:
+            if f < x0:
+                return (prev, s) if prev is not None else s
+            if f <= x1:
+                return int(s + (e - s) * (f - x0) / max(1e-9, x1 - x0))
+            prev = e
+        return self.segs[-1][1]

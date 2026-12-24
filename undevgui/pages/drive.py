@@ -1,4 +1,4 @@
-import bisect, os
+import os
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QHBoxLayout, QComboBox, QCheckBox, QFileDialog, QGridLayout, QLabel, QMenu
 from .base import Page
@@ -86,7 +86,7 @@ class DrivePage(Page):
 
         self.images = []            # [(label, path)]
         self.info = None
-        self.filemap = None         # ([abs offsets], [(offset, size, name)])
+        self.filemap = None         # DiscMap of the selected disc
         self.timer = QTimer(self); self.timer.setInterval(500); self.timer.timeout.connect(self._tick)
         self.scan_games()
 
@@ -147,19 +147,12 @@ class DrivePage(Page):
                    on_fail=lambda e: self._inspected({"path": p, "error": e.split("\n")[0]}))
 
     def _inspect(self, p):
-        from undevlib.discbuild import image_info, read_fst
+        from undevlib.discbuild import image_info, disc_map
         info = image_info(p)
-        fm = None
         try:
-            img = undev.open_image(p)
-            pd, sh = info.get("fs_base", 0x840000), info.get("fs_shift", 2)
-            if info.get("files") is not None:
-                ents = read_fst(lambda o, n: img.read(pd + o, n)[0], sh)[0]
-                lst = sorted((pd + off, size, "/".join(parts)) for parts, d, off, size in ents if not d)
-                fm = ([e[0] for e in lst], lst)
+            info["_filemap"] = disc_map(undev.open_image(p))
         except Exception:
-            pass
-        info["_filemap"] = fm
+            info["_filemap"] = None
         return info
 
     def _inspected(self, info):
@@ -322,13 +315,8 @@ class DrivePage(Page):
             self.t_last.set("%#x" % off, "%s · %s" % (name or "system area", human(ln)))
 
     def _file_at(self, off):
-        if not self.filemap:
-            return None
-        starts, lst = self.filemap
-        i = bisect.bisect_right(starts, off) - 1
-        if i >= 0 and lst[i][0] <= off < lst[i][0] + max(lst[i][1], 1):
-            return lst[i][2]
-        return None
+        hit = self.filemap.lookup(off) if self.filemap else None
+        return hit[0] if hit else None
 
     def refresh(self):
         serving = self.state.serving is not None
