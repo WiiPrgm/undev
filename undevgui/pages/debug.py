@@ -57,7 +57,10 @@ class DebugPage(Page):
         self.enc = QComboBox(); self.enc.addItems(["utf-8", "shift_jis", "latin-1"])
         self.go = button("Start", "Primary", self.start, "Show the console's OSReport output")
         self.halt = button("Stop", fn=self.stop)
-        for w in (self.src, self.enc, button("Check chips", fn=self.peek,
+        self.sym_btn = button("Symbols…", fn=self.choose_symbols,
+                              tip="The game's .map or .elf: addresses in crash dumps (OSPanic, exceptions) get "
+                                  "function names. undev looks next to the served disc and on it by itself.")
+        for w in (self.src, self.enc, self.sym_btn, button("Check chips", fn=self.peek,
                                              tip="Show what each USB chip's UART has received; finds the chip "
                                                  "that hears the console"),
                   button("Clear", fn=lambda: self.out.clear()), button("Save…", fn=self.save), self.halt, self.go):
@@ -75,6 +78,11 @@ class DebugPage(Page):
         self.status = QLabel(""); self.status.setObjectName("Muted")
         self.lay.addWidget(self.status)
         self.reader = None
+        self.syms = None             # undevlib.symbols.Symbols
+        self.syms_where = None
+        self.syms_manual = False
+        self.syms_disc = None        # the disc the automatic symbols came from
+        self.annot = None
         self.fill_sources()
 
     def fill_sources(self):
@@ -86,15 +94,65 @@ class DebugPage(Page):
         i = self.src.findText(cur)
         self.src.setCurrentIndex(max(i, 0))
 
+    # ---------------------------------------------------------------- symbols
+    def _served_path(self):
+        drive = self.win.pages[self.win.page_labels.index("Disc drive")]
+        return getattr(drive, "serving_path", None) if self.state.serving else None
+
+    def _set_symbols(self, syms, where, manual):
+        from undevlib.symbols import Annotator, annotate
+        self.syms, self.syms_where, self.syms_manual = syms, where, manual
+        self.annot = Annotator(syms) if syms else None
+        if syms:
+            self.win.log("[debug] crash addresses get names from %s (%d symbols)" % (where, len(syms)))
+            old = self.out.toPlainText()
+            if old and "<- " not in old:          # name what's already there; a line still arriving waits
+                done, _, rest = old.rpartition("\n")
+                if done:
+                    self.out.setPlainText(annotate(done + "\n", syms) + rest)
+                    self.out.moveCursor(QTextCursor.End)
+                self.annot.partial = rest
+        self._sym_status()
+
+    def _sym_status(self):
+        self.sym_btn.setToolTip(("Symbols: %s (%d)" % (self.syms_where, len(self.syms))) if self.syms else
+                                "The game's .map or .elf: addresses in crash dumps (OSPanic, exceptions) get "
+                                "function names. undev looks next to the served disc and on it by itself.")
+        self.sym_btn.setText("Symbols ✓" if self.syms else "Symbols…")
+
+    def auto_symbols(self):
+        """Symbols for the disc being served, unless some were chosen by hand."""
+        p = self._served_path()
+        if self.syms_manual or not p or p == self.syms_disc:
+            return
+        self.syms_disc = p
+        syms, where = undev.symbols_for_disc(p)
+        if syms:
+            self._set_symbols(syms, where, False)
+
+    def choose_symbols(self):
+        from undevlib import symbols as S
+        start = os.path.dirname(self._served_path() or "") or os.getcwd()
+        p, _ = QFileDialog.getOpenFileName(self, "The game's symbols", start,
+                                           "Symbols (*.map *.elf *.plf);;All files (*)")
+        if not p:
+            return
+        try:
+            self._set_symbols(S.load(p), os.path.basename(p), True)
+        except (OSError, S.SymbolError) as e:
+            self.win.alert("Symbols", str(e))
+
     def start(self):
         if self.reader:
             return
+        self.auto_symbols()
         self.reader = Reader(self.src.currentText(), self.enc.currentText())
         self.reader.got.connect(self._got)
         self.reader.failed.connect(self._failed)
         self.reader.finished.connect(self._finished)
         self.state.console_active = self.src.currentText() == EXI
-        self.reader.start()
+        from ..jobs import track
+        track(self.reader).start()
         self.status.setText("Reading %s…" % self.src.currentText())
         self.refresh()
 
@@ -106,7 +164,7 @@ class DebugPage(Page):
         bar = self.out.verticalScrollBar()
         at_end = bar.value() >= bar.maximum() - 4
         self.out.moveCursor(QTextCursor.End)
-        self.out.insertPlainText(text)
+        self.out.insertPlainText(self.annot.feed(text, separate=True) if self.annot else text)
         if at_end:
             bar.setValue(bar.maximum())
         self.status.setText("Reading %s · %s bytes" % (self.reader.source, "{:,}".format(self.reader.count)))
@@ -148,6 +206,10 @@ class DebugPage(Page):
             self.win.log("[debug] saved %s" % p)
 
     def refresh(self):
+        try:
+            self.auto_symbols()
+        except Exception as e:
+            self.win.log("[debug] symbols: %s" % e)
         running = self.reader is not None
         self.go.setEnabled(not running)
         self.halt.setEnabled(running)

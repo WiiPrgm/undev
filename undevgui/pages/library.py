@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QHBoxLayout, QGridLayout, QLineEdit, QFileDialog, QTableWidgetItem,
                                QAbstractItemView, QHeaderView)
 from .base import Page
+from ..jobs import run_job
 from ..widgets import Card, banner, button, muted, section, table, kv_grid, set_banner, human
 from ..theme import DANGER, MUTED, WARN
 from undevlib import library
@@ -83,7 +84,11 @@ class LibraryPage(Page):
         self.b_master = button("Master…", fn=self.master, tip="Write an RVT-R master (.rvm) of this game")
         self.b_unlock = button("Save unlocked copy…", fn=self.unlock,
                                tip="A copy of this password-protected master that needs no password")
-        for i, b in enumerate((self.b_serve, self.b_show, self.b_unpack, self.b_build, self.b_master, self.b_unlock)):
+        self.b_verify = button("Verify", fn=self.verify, tip="Check this master's disc against the CRC-16 its "
+                                                           "header records (reads the whole file)")
+        self.verified = {}           # (path, mtime, bytes) -> verify_master's result
+        for i, b in enumerate((self.b_serve, self.b_show, self.b_unpack, self.b_build, self.b_master, self.b_unlock,
+                               self.b_verify)):
             g.addWidget(b, i // 2, i % 2)
         d.lay.addLayout(g)
         d.lay.addStretch(1)
@@ -200,7 +205,7 @@ class LibraryPage(Page):
 
     def show_details(self):
         g = self.current
-        for b in (self.b_serve, self.b_unpack, self.b_build, self.b_show, self.b_master, self.b_unlock):
+        for b in (self.b_serve, self.b_unpack, self.b_build, self.b_show, self.b_master, self.b_unlock, self.b_verify):
             b.setEnabled(g is not None)
         self.serve_btn.setEnabled(g is not None and g["kind"] != "folder")
         retail = bool(g and (self.state.library_info.get(g["path"]) or {}).get("retail"))
@@ -229,6 +234,16 @@ class LibraryPage(Page):
             rows.append(("Format", "GameCube disc"))
             rows.append(("Audio streaming", "yes, buffer size %d" % info["stream_buffer"]
                          if info.get("audio_streaming") else "no"))
+        if "master_layout" in info or info.get("protected"):
+            rows.append(("Master", info.get("master_layout") or "password-protected"))
+            v = self.verified.get(self._vkey(g))
+            if v is not None:
+                rows.append(("Checksums", "header and disc OK (CRC-16 %04X)" % v["computed"] if v["crc_ok"] else
+                             "problem: " + (v["note"] or "couldn't be checked")))
+            elif info.get("master_header"):
+                rows.append(("Checksums", "header problem: " + info["master_header"]))
+            elif "master_header" in info:
+                rows.append(("Checksums", "header OK · disc not checked yet (Verify reads the whole file)"))
         served = self.win.last_served().get(os.path.normcase(os.path.abspath(g["path"])))
         rows.append(("Last served", library.ago(served)))
         if info.get("locked") in ("password", "wrong"):
@@ -245,6 +260,7 @@ class LibraryPage(Page):
         self.b_build.setText({"folder": "Build .dlf…", ".dlf": "Pack .rpf…"}.get(g["kind"], "Build…"))
         self.b_master.setEnabled(not info.get("retail") and not info.get("error"))
         self.b_unlock.setEnabled(bool(info.get("protected")))
+        self.b_verify.setEnabled("master_layout" in info or bool(info.get("protected")))
 
     # ---------------------------------------------------------------- actions
     def serve(self):
@@ -285,6 +301,32 @@ class LibraryPage(Page):
             tab.src.set(g["path"]); tab.dst.set(os.path.splitext(g["path"])[0] + ".rpf")
             make.tabs.setCurrentIndex(2)
         self.win.goto("Make DLF / RPF / RVM")
+
+    def _vkey(self, g):
+        return (g["path"], g.get("mtime"), g.get("bytes"))
+
+    def verify(self):
+        g = self.current
+        if not g:
+            return
+        make = self._make_page()
+        if not make.master._can_open(g["path"]):
+            return
+        path, key = g["path"], self._vkey(g)
+
+        def work(job):
+            import undev
+            return undev.verify_master(path, progress=lambda d, t: job.progress.emit(d, t, "Checking"),
+                                       cancel=lambda: job.cancel)
+
+        def done(res):
+            self.verified[key] = res
+            self.win.log("[verify] %s: %s" % (os.path.basename(path), "the disc matches its header's CRC-16 (%04X)"
+                                              % res["computed"] if res["crc_ok"] else res["note"]))
+            if not res["crc_ok"]:
+                self.win.alert("Verify", "%s: %s." % (os.path.basename(path), res["note"]))
+            self.show_details()
+        run_job(self.win, "Checking %s" % os.path.basename(path), work, done)
 
     def _make_page(self):
         return self.win.pages[self.win.page_labels.index("Make DLF / RPF / RVM")]

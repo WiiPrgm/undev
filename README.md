@@ -24,7 +24,7 @@ sidebar does the same later.
 | Game library | Every .rpf, .rvm, .dlf, Wii .iso/.wbfs and GameCube .iso/.gcm in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
 | Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads, read speed and the file being read; drive controls: eject/load, change disc, disc errors, pause, real drive speed (see below) |
 | Disc access monitor | Every read, seek and audio-stream block while a disc is served: the file it's in, the offset in that file, how long it took, whether it came from the read-ahead cache, and the error if it failed; a per-file summary (reads, data, first and last read); a map of where on the disc the reads go; a filter; Export CSV… (see below) |
-| Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
+| Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below), with function names in crash dumps when the game's .map or .elf is found |
 | Make DLF / RPF / RVM | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf, write an RVT-R master (.rvm), save an unlocked copy of a password-protected master |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, key files (Wii and dev common key, read from your own files), DI FPGA bitstream, boot on start, reset after loading |
@@ -123,7 +123,8 @@ python undev.py remote [HOST] ACTION        use a hub: status, games, serve NAME
                                             send FILE, stop, eject, errors MODE, pause, speed, swap, reset, log
 python undev.py convert game.iso [--dlf]    retail disc (.iso, .wbfs) -> dev .rpf, or a folder + .dlf
 python undev.py ndev-info                   what undev reads from the NDEV folder and SDK
-python undev.py console                     the console's debug output (OSReport)
+python undev.py console [--map game.map]    the console's debug output (OSReport), with names
+python undev.py symbolize crash.txt --map game.map   function names for a saved crash dump
 python undev.py games                       the discs in the games folder and its subfolders
 ```
 
@@ -199,6 +200,13 @@ master. Like makervm, it writes a 0x8000-byte header and then the whole disc:
 that needs no password, as `makervm -d` would, usually without the password (see above). It
 checks the copy against the CRC-16 the master records, so a disc header undev had to rebuild
 is reported if it isn't exactly the original.
+
+Checking a master: the library checks every master's header checksum when it lists it (a
+master whose header doesn't check out gets a note), and shows whether it's a whole disc or
+stops after the last file. **Verify** in the library (or `undev.py inspect game.rvm --verify`)
+reads the whole file and checks the disc against the CRC-16 its header records, so a damaged
+or changed master is caught. A password-protected master is checked unscrambled, as makervm
+computed its checksum.
 
 ### GameCube discs
 
@@ -409,6 +417,29 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
 4. Either way, a USB-serial adapter on the NDEV's serial port works: pick its COM port on
    the Debug output page (`console --serial COM3`; needs `pip install pyserial`).
 
+### Function names in crash dumps
+
+When a game crashes or calls OSPanic, the SDK's OS library prints a context dump (registers,
+the faulting instruction) and a stack trace, all as bare addresses. With the game's symbols,
+undev adds the function name (and object file) after each of them, live on the Debug output
+page and in `undev.py console`, or afterwards for saved output:
+
+```
+LR   = 0x80006ab0                   CR   = 0x24000088
+        <- LR: main+0xc (main.o)
+0x80412300:   0x80412320    0x80006ac0
+        <- Game::Draw()+0x1c (game.o)
+```
+
+It names LR, SRR0, the faulting instruction, every stack frame's saved LR, and any register
+that holds a code address; data pointers stay as they are. Symbols come from the game's
+CodeWarrior `.map` (also the format Dolphin saves symbol maps in), a GNU `.map` (devkitPPC) or
+its `.elf`; CodeWarrior's C++ names are shown demangled. undev looks for them next to the
+served disc (same name), in its game folder, and inside the disc's own files (some dev builds
+ship their `.map`), or you pick one with **Symbols…**. On the command line:
+`undev.py console --map game.map`, `undev.py symbolize crash.txt --map game.map`, or
+`--disc game.rpf` to let undev find them.
+
 ## Tests
 
 `python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge,
@@ -438,6 +469,26 @@ makervm.dll with ODEM's DlfFile.dll in Unicorn (inside a small Win32 stand-in, `
 and checks that undev writes the same files byte for byte: from a `.dlf` and an `.rpf`, with
 passwords, trimmed and full size, GameCube mode, empty files, the disc count and dual-layer
 sizes, and that makervm -d's decoder gives the same file as undev's unlocked copy.
+
+`python3 test_odem_drive.py NDEV-FOLDER` goes further than test_odem_diff.py: it runs ODEM's
+main-loop pieces (command dispatcher, cover state machine, a console's drive reset, error
+report, stream refill, read-ahead) and ODEM's separate audio-writer thread, all in Unicorn,
+next to undev's drive loop, on random sequences of every drive command (good and bad fields),
+idle time, eject/load presses at any moment, console resets, disc errors, audio sessions
+(disc ID, 0xE4, 0xE1) and a console draining the audio FIFO. After every step it compares the
+data sent, the errors, every DI bridge call, the drive and cover state and timing, the stream
+fields, the audio queue and the decoded audio. It found, and undev now matches: the DVD-Video
+commands' field and drive checks, Stop Laser also ending a stream, the F0 FF test hooks'
+selector byte, and an Eject/Load press that arrives as the cover finishes moving (ODEM keeps
+it for the next tick). Not compared, on purpose: Pause during streaming, commands for
+DiExtension.dll clients, and ODEM's buffer arithmetic when the console shrinks the buffer
+below what's queued (undev doesn't copy that wraparound). The default (three seeds of 3,000
+steps) takes under a minute; `--seeds 1,2,…` and `--steps N` run longer. It needs `pip install
+unicorn`.
+
+`python3 test_symbols.py` checks the symbol readers, the demangler and the crash-dump
+annotation (all at once and arriving live), finding symbols next to and on a disc, and
+`undev.py symbolize`.
 
 `python3 test_hub.py` runs a hub in front of the simulated NDEV and connects to it over
 TCP: discovery, passwords, serving games from the hub and from the client, drive controls,

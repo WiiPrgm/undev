@@ -444,4 +444,5 @@ def main(argv=None):
             w.grab().save(os.path.join(out, "%02d_%s.png" % (i, w.page_labels[i].replace(" ", "_").replace("/", "-"))))
         return 0
     w.start()
-    return app.exec()
+    from .jobs import shutdown
+    return shutdown(app.exec())

@@ -36,6 +36,8 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py convert game.iso [--dlf]       retail disc (.iso, .wbfs) -> dev .rpf (or folder + .dlf)
   python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
   python undev.py console [--serial COM3]        the console's debug output (OSReport)
+      [--map game.map]                           ... with function names in crash dumps
+  python undev.py symbolize crash.txt --map game.map   function names for a saved crash dump
   python undev.py games                          the discs in the games folder (and subfolders)
   python undev.py setup [--remove]               Windows: WinUSB; Linux: udev rule
 
@@ -200,7 +202,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-24.2"
+UNDEV_VERSION = "2026-12-24.3"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -2131,7 +2133,12 @@ class DriveEmulator:
 
     def cover_tick(self):
         now = time.monotonic()
-        req, self._cover_req = self._cover_req, False
+
+        def take():
+            # ODEM takes a press only where it acts on it: one that comes as the cover
+            # finishes moving waits for the next tick (and then moves it back)
+            req, self._cover_req = self._cover_req, False
+            return req
         if self._swap is not None:
             if self.cover_phase == 1:
                 self.img, self.disc_name = self._swap
@@ -2139,24 +2146,24 @@ class DriveEmulator:
                 self.head = 0
                 self.cache.clear()
                 self.out("disc changed to %s" % self.disc_name)
-                req = True                          # and close the cover again
-            elif not req and (self.cover_phase == 0 or self.cover_dir == 1):
-                req = True                          # open it (or turn round while closing)
+                self._cover_req = True              # and close the cover again
+            elif not self._cover_req and (self.cover_phase == 0 or self.cover_dir == 1):
+                self._cover_req = True              # open it (or turn round while closing)
         d = self.di
         if self.state not in (ST_COVER_OPEN, ST_NO_DISC):
-            if req:
+            if take():
                 self.state = ST_COVER_OPEN
                 self._cover_move(False, now)
                 d.control_ex(0, 0x18)
                 self.out("cover opening (eject)")
         elif self.state == ST_NO_DISC:
-            if req:
+            if take():
                 self.state = ST_COVER_OPEN
                 self._cover_move(True, now)
                 d.control_ex(0, 0x18)
                 self.out("cover closing (load)")
         elif self.cover_phase == 1:
-            if req:
+            if take():
                 self._cover_move(True, now)
                 self.out("cover closing (load)")
         elif self.cover_phase == 3:
@@ -2170,7 +2177,7 @@ class DriveEmulator:
                     self.cover_phase = 1
                     d.control_ex(0x10, 0)
                     self.out("cover open")
-            elif req:
+            elif take():
                 self.cover_dir ^= 1
                 self.cover_t0, self.cover_dur = now, self.cover_time - elapsed
                 self.out("cover %s instead" % ("closing" if self.cover_dir else "opening"))
@@ -2701,20 +2708,34 @@ class DriveEmulator:
 
     def c_stop_laser(self, c):
         self.err = 0
+        self.playing = False                # ODEM's 0xD2 also ends a stream
         self.reply(b"\x00" * 4)
 
-    def c_dvd_video(self, c):              # 0xD0/0xD1/0xAD/0xA4: not available
-        if self.state != ST_READY and self.state_error() is not None:
+    def c_dvd_video(self, c):              # 0xD0/0xD1/0xAD/0xA4: DVD-Video commands, not available
+        op = c[0]                           # each checks its own fields; only 0xD0 and 0xA4 the drive
+        if op == 0xD1:
+            bad, drive = (c[1] & 0xFE) or c[2] or c[4] or any(c[8:12]), False
+        elif op == 0xAD:
+            bad, drive = c[1] or c[2] or (c[3] & 0x3F) or c[4] or c[8], False
+        elif op == 0xD0:
+            bad, drive = c[1] or c[2] or (c[3] & 0x3F) or c[4] or c[8], True
+        else:                               # 0xA4
+            bad, drive = c[2] or c[3] or c[4] or any(c[8:12]), True
+        if bad:
+            self.err = E_INVALID_FIELD
+        elif drive and self.error_mode == "fatal":
+            self.err = E_MOTOR_STOPPED
+        elif drive and self.state_error() is not None:
             self.err = self.state_error()
         else:
             self.err = E_INVALID_COMMAND
 
-    def c_test(self, c):                   # F0 FF 00 0x: ODEM's cover/eject test hooks
+    def c_test(self, c):                   # F0 FF 0x: ODEM's cover-line test hooks
         actions = {0: (0, 0x08), 1: (0x08, 0), 2: (0, 0x10), 3: (0x10, 0)}
-        if c[2] == 0 and c[3] in actions:
-            self.di.control_ex(*actions[c[3]])
+        if c[2] in actions:                 # ODEM records no error for these
+            self.di.control_ex(*actions[c[2]])
             self.reply(b"\x00" * 4)
-        else:
+        else:                               # ODEM hands the rest to DiExtension.dll clients
             self.err = E_INVALID_COMMAND
 
 
@@ -2840,6 +2861,21 @@ def cmd_inspect(args, fw):
                     print("  PROBLEM: " + p)
                 sys.exit(1)
             print("  verify: all %d files in the FST are covered by table entries" % nfiles)
+    elif isinstance(img, DiscImage) and img.header == 0x8000:
+        from undevlib import discbuild as db
+        f = db.master_facts(img)
+        print("  master: %s, header %s%s" % (f["master_layout"], "checksum OK" if not f["master_header"] else
+                                              "problem: " + f["master_header"],
+                                              ", disc %d of a set" % f["master_discs"] if (f["master_discs"] or 1) > 1
+                                              else ""))
+        if args.verify:
+            r = verify_master(args.image, password=args.password, progress=_progress_printer("checking"))
+            print("")
+            if r["crc_ok"]:
+                print("  verify: the whole disc matches the header's CRC-16 (%04X)" % r["computed"])
+            else:
+                print("  PROBLEM: " + (r["note"] or "the disc couldn't be checked"))
+                sys.exit(1)
 
 
 SERVE_KEYS = ("keys: E eject/load  S change disc  P pause reads  R retry errors  F fatal errors  "
@@ -3254,6 +3290,48 @@ def save_unlocked(path, out, password=None, progress=None, cancel=None):
     return img.unlocked_by, note
 
 
+def verify_master(path, password=None, progress=None, cancel=None):
+    """Check a master against what its header records: the header's own CRC-16, then the
+    CRC-16 of the whole disc (unscrambled first, for a password-protected one). Returns a
+    dict: header (None or what's wrong), crc_ok (True, False, or None if it couldn't be
+    checked), stored, computed, layout, discs, protected, note."""
+    from undevlib import rvmmaster as rm, rvmcrypt, discbuild as db
+    import binascii
+    with open(path, "rb") as f:
+        h = f.read(rm.HEADER)
+    res = {"header": rm.check_header(h), "crc_ok": None, "stored": None, "computed": None, "note": None,
+           "protected": len(h) > rvmcrypt.FLAG and h[rvmcrypt.FLAG] != 0}
+    try:
+        img = open_image(path, password=password)
+    except rvmcrypt.RvmLocked as e:
+        res["note"] = "the disc can't be checked: %s" % e
+        return res
+    if not isinstance(img, DiscImage) or img.header != 0x8000:
+        raise ValueError("%s isn't a master (it has no 0x8000-byte header)" % os.path.basename(path))
+    facts = db.master_facts(img)
+    res.update(layout=facts["master_layout"], discs=facts["master_discs"])
+    if res["header"]:
+        res["note"] = "the header doesn't check out (%s), so there's no checksum to check the disc against" % (
+            res["header"])
+        return res
+    total, done, crc = img.data_size, 0, 0
+    while done < total:
+        if cancel and cancel():
+            raise ValueError("cancelled")
+        n = min(16 << 20, total - done)
+        crc = binascii.crc_hqx(img.read(done, n)[0], crc)
+        done += n
+        if progress:
+            progress(done, total)
+    res.update(stored=rm.disc_crc(h), computed=crc, crc_ok=crc == rm.disc_crc(h))
+    if not res["crc_ok"]:
+        res["note"] = ("the disc's CRC-16 is %04X but the header records %04X: the file is damaged or was changed "
+                       "after it was mastered" % (crc, res["stored"]))
+        if res["protected"] and img.unlocked_by == "rebuilt":
+            res["note"] += " (or the disc header undev rebuilt to unlock it isn't the original)"
+    return res
+
+
 def default_unlocked_name(path):
     stem, ext = os.path.splitext(path)
     return stem + "-unlocked" + (ext or ".rvm")
@@ -3572,6 +3650,12 @@ def cmd_console(args, fw):
         print("(printable text in a buffer means that chip receives the console's serial output)")
         return
     out = ConsoleText(args.encoding)
+    syms = _load_symbols(args)
+    annot = None
+    if syms is not None:
+        from undevlib.symbols import Annotator
+        annot = Annotator(syms)
+        print("crash addresses get names from %s (%d symbols)" % (syms.source, len(syms)))
     try:
         if args.serial:
             src = open_serial_console(args.serial)
@@ -3584,7 +3668,8 @@ def cmd_console(args, fw):
         while True:
             data = read()
             if data:
-                sys.stdout.write(out.feed(data))
+                text = out.feed(data)
+                sys.stdout.write(annot.feed(text, separate=True) if annot else text)
                 sys.stdout.flush()
             elif not args.serial:
                 time.sleep(0.004)
@@ -3594,6 +3679,59 @@ def cmd_console(args, fw):
         sys.exit(str(e))
     except _usb().core.USBError as e:
         sys.exit("\nEXI TO USB stopped answering (%s)" % e)
+
+
+def symbols_for_disc(path):
+    """(Symbols, where they came from) for a disc: a .map/.elf next to it or in its game
+    folder, else one inside the disc's file system. (None, None) if there's none."""
+    from undevlib import symbols as S, discbuild as db
+    for p in S.candidates(path):
+        try:
+            return S.load(p), p
+        except (OSError, S.SymbolError):
+            continue
+    try:
+        img = open_image(path)
+        info = db.image_info(path)
+        for name, size, read in S.on_disc(img, info["fs_base"], info["fs_shift"]):
+            if size > 64 << 20:
+                continue
+            try:
+                return S.load(read(), name=name), "%s (on the disc)" % name
+            except S.SymbolError:
+                continue
+    except Exception:
+        pass
+    return None, None
+
+
+def _load_symbols(args):
+    from undevlib import symbols as S
+    if getattr(args, "map", None):
+        try:
+            return S.load(args.map)
+        except (OSError, S.SymbolError) as e:
+            sys.exit("symbols: %s" % e)
+    if getattr(args, "disc", None):
+        syms, where = symbols_for_disc(find_game(args.disc, args.games))
+        if syms is None:
+            sys.exit("no symbols found for %s (give a .map or .elf with --map)" % args.disc)
+        print("symbols: %s (%d)" % (where, len(syms)), file=sys.stderr)
+        return syms
+    return None
+
+
+def cmd_symbolize(args, fw):
+    from undevlib import symbols as S
+    syms = _load_symbols(args)
+    if syms is None:
+        sys.exit("give the game's symbols: --map game.map (or .elf), or --disc game.rpf to look for them")
+    if args.text in (None, "-"):
+        text = sys.stdin.read()
+    else:
+        with open(args.text, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    sys.stdout.write(S.annotate(text, syms))
 
 
 def cmd_games(args, fw):
@@ -3715,7 +3853,7 @@ def main():
     i.add_argument("--password", help="the password of a password-protected .rvm (makervm -e)")
     i.add_argument("--header", type=lambda v: int(v, 0), default=None)
     i.add_argument("--verify", action="store_true",
-                   help=".rpf: check every FST file against the table")
+                   help=".rpf: check every FST file against the table; master: check the disc's CRC-16")
     i.add_argument("--entries", action="store_true", help=".rpf: list the table")
     b = sub.add_parser("build", help="make an .rpf or .dlf from a game folder (sys/ + files/)")
     b.add_argument("folder", help="folder with sys/ (boot.bin, bi2.bin, apploader.img, main.dol) and files/")
@@ -3789,6 +3927,12 @@ def main():
     co.add_argument("--regs", action="store_true",
                     help="dump the EXI bridges' FPGA registers twice and mark changes (diagnostic)")
     co.add_argument("--encoding", default="utf-8", help="text encoding (e.g. shift_jis)")
+    co.add_argument("--map", metavar="FILE", help="the game's .map or .elf: crash dumps get function names")
+    co.add_argument("--disc", metavar="DISC", help="look for the symbols next to (or on) this disc")
+    sy = sub.add_parser("symbolize", help="add function names to a saved crash dump (OSPanic, exceptions)")
+    sy.add_argument("text", nargs="?", help="the saved output (default: read it from the input)")
+    sy.add_argument("--map", metavar="FILE", help="the game's .map (CodeWarrior or GNU) or .elf")
+    sy.add_argument("--disc", metavar="DISC", help="look for the symbols next to (or on) this disc")
     if len(sys.argv) == 1:
         return run_gui()
     args = ap.parse_args()
@@ -3826,7 +3970,7 @@ def main():
          "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
          "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console, "games": cmd_games,
          "convert": cmd_convert, "master": cmd_master, "unlock": cmd_unlock, "hub": cmd_hub, "find": cmd_find,
-         "remote": cmd_remote}[args.cmd](args, fw)
+         "remote": cmd_remote, "symbolize": cmd_symbolize}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

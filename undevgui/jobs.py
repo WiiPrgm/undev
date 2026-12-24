@@ -1,7 +1,34 @@
 """Run long operations off the GUI thread (booting, serving, building), like supern0va's jobs."""
-import traceback
+import os, sys, time, traceback
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import QProgressDialog
+
+_live = set()          # every thread started through here (and the Debug page's reader) until it ends
+
+
+def track(thread):
+    """Remember a QThread until it finishes, so shutdown() can wait for it."""
+    _live.add(thread)
+    thread.finished.connect(lambda: _live.discard(thread))
+    return thread
+
+
+def shutdown(code, wait_s=3.0):
+    """After the window closes: ask running threads to stop and give them wait_s seconds.
+    One that's still in a USB call or a folder scan then is left running and the process
+    ends without destroying it, because Qt aborts if a QThread is destroyed while it runs."""
+    end = time.monotonic() + wait_s
+    for t in list(_live):
+        if hasattr(t, "cancel"):
+            t.cancel = True
+        if isinstance(getattr(t, "stop", None), bool):
+            t.stop = True
+    for t in list(_live):
+        t.wait(max(0, int((end - time.monotonic()) * 1000)))
+    if any(t.isRunning() for t in _live):
+        sys.stdout.flush(); sys.stderr.flush()
+        os._exit(code or 0)
+    return code
 
 
 class Job(QThread):
@@ -41,7 +68,7 @@ def background(win, fn, on_done=None, on_fail=None, log=True, progress=None):
     job.failed.connect(on_fail or (lambda e: win.log("[error] " + e)))
     win._jobs = getattr(win, "_jobs", set()); win._jobs.add(job)
     job.finished.connect(lambda: win._jobs.discard(job))
-    job.start()
+    track(job).start()
     return job
 
 
@@ -76,5 +103,5 @@ def run_job(win, title, fn, on_done=None):
     dlg.canceled.connect(lambda: setattr(job, "cancel", True))
     win._jobs = getattr(win, "_jobs", set()); win._jobs.add(job)
     job.finished.connect(lambda: win._jobs.discard(job))
-    job.start()
+    track(job).start()
     return job

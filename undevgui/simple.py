@@ -457,4 +457,5 @@ def main(argv=None):
     w = SimpleWindow(argv)
     w.show()
     w.start()
-    return app.exec()
+    from .jobs import shutdown
+    return shutdown(app.exec())

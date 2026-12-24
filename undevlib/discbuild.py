@@ -721,6 +721,12 @@ def image_info(path):
             "reads it, so it serves like any other." % how)
         info["type"] += ", password-protected"
         info["protected"] = True
+    if getattr(img, "header", 0) == 0x8000:
+        info.update(master_facts(img))
+        if info["master_header"]:
+            info.setdefault("notes", []).append(
+                "Its master header doesn't check out (%s): the file may be damaged, or it wasn't made by "
+                "makervm. Verify checks the whole disc." % info["master_header"])
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
             pd, sh = info["fs_base"], info["fs_shift"]
@@ -729,6 +735,23 @@ def image_info(path):
         except Exception:
             pass
     return info
+
+
+def master_facts(img):
+    """What a master's header and size say, without reading the disc: master_header (None if
+    its checksum is right, else why not), master_layout, master_discs, master_crc."""
+    from . import rvmmaster as rm
+    img.f.seek(0)
+    h = img.f.read(rm.HEADER)
+    n = img.data_size
+    layout = {rm.SL_SIZE: "a whole single-layer disc", rm.DL_SIZE: "a whole dual-layer disc",
+              rm.GC_SIZE: "a whole GameCube disc"}.get(n)
+    if layout is None:
+        layout = ("stops after the last file (makervm -q)" if n % rm.BLOCK == 0 and n < rm.DL_SIZE else
+                  "not a whole number of 32 KiB blocks" if n % rm.BLOCK else "longer than a disc")
+    bad = rm.check_header(h)
+    return {"master_header": bad, "master_layout": layout, "master_discs": h[0x844] if not bad else None,
+            "master_crc": rm.disc_crc(h) if not bad else None}
 
 
 # =========================================================================== disc map

@@ -114,6 +114,27 @@ def own_checks(tmp):
     undev.write_master(out, out3, trim=True)
     check(open(out3, "rb").read() == m, "mastering a master gives it back unchanged")
 
+    # checking masters
+    r = undev.verify_master(out)
+    info = db.image_info(out)
+    check(r["crc_ok"] and r["header"] is None and r["layout"].startswith("stops after the last file")
+          and info.get("master_header") is None and info.get("master_crc") == r["computed"],
+          "verify: a good master's disc matches its header's CRC-16")
+    bad = os.path.join(tmp, "bad.rvm")
+    d = bytearray(m)
+    d[0x9000] ^= 1
+    open(bad, "wb").write(d)
+    r = undev.verify_master(bad)
+    check(r["header"] is None and r["crc_ok"] is False and "damaged" in r["note"], "verify: one flipped bit in the "
+          "disc is caught")
+    d = bytearray(m)
+    d[0x844] = 7
+    open(bad, "wb").write(d)
+    r = undev.verify_master(bad)
+    info = db.image_info(bad)
+    check(r["header"] and r["crc_ok"] is None and info["master_header"]
+          and any("doesn't check out" in n for n in info["notes"]), "a changed header is caught when it's listed")
+
     # passwords, with a made-up table
     fake = list(range(256))
     random.Random(4).shuffle(fake)
@@ -133,6 +154,9 @@ def own_checks(tmp):
         how, note = undev.save_unlocked(p, u)
         check(how == "padding" and note is None and open(u, "rb").read() == m,
               "the unlocked copy is the unprotected master byte for byte, and its checksum says so")
+        r = undev.verify_master(p)
+        check(r["crc_ok"] and r["protected"], "verify: a password-protected master checks out (its CRC-16 covers "
+                                               "the unscrambled disc)")
         try:
             undev.save_unlocked(out, os.path.join(tmp, "x.rvm"))
             ok = False

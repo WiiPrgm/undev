@@ -162,31 +162,42 @@ class Win32:
                 k += 20
         return base + entry, exports
 
-    def stub(self, name, dll="", handler=None, nargs=None):
+    def stub(self, name, dll="", handler=None, nargs=None, cdecl=False):
+        """An address that answers calls in Python. apis entries are (nargs, handler) for
+        stdcall, or (nargs, handler, "cdecl") when the caller pops the arguments."""
         if handler is None:
             if name not in self.apis:
                 handler, nargs = None, 0
             else:
-                nargs, handler = self.apis[name]
+                ent = self.apis[name]
+                nargs, handler = ent[0], ent[1]
+                cdecl = len(ent) > 2 and ent[2] == "cdecl"
         a = self.next_stub
         self.next_stub += 4
         self.uc.mem_write(a, b"\xC3")
-        self.stubs[a] = (name, nargs, handler)
+        self.stubs[a] = (name, nargs, handler, cdecl)
         self.uc.hook_add(UC_HOOK_CODE, self._stub, None, begin=a, end=a)
         return a
 
+    def hook_func(self, addr, name, nargs, handler, cdecl=False):
+        """Answer calls to a function inside a loaded image (at addr) in Python instead."""
+        self.stubs[addr] = (name, nargs, handler, cdecl)
+        self.uc.hook_add(UC_HOOK_CODE, self._stub, None, begin=addr, end=addr)
+
     def _stub(self, uc, addr, size, _):
-        name, nargs, fn = self.stubs[addr]
+        name, nargs, fn, cdecl = self.stubs[addr]
         if fn is None:
             raise EmuError("unimplemented API " + name)
         esp = uc.reg_read(UC_X86_REG_ESP)
         ret = self.r32(esp)
         args = [self.r32(esp + 4 + 4 * i) for i in range(nargs)]
+        self.stub_esp = esp
         rv = fn(*args)
         if rv is not None:
             uc.reg_write(UC_X86_REG_EAX, rv & 0xFFFFFFFF)
-        uc.reg_write(UC_X86_REG_ESP, esp + 4 + 4 * nargs)
-        uc.reg_write(UC_X86_REG_EIP, ret)
+        if uc.reg_read(UC_X86_REG_EIP) == addr:   # unless the handler sent execution elsewhere
+            uc.reg_write(UC_X86_REG_ESP, esp + 4 + (0 if cdecl else 4 * nargs))
+            uc.reg_write(UC_X86_REG_EIP, ret)
 
     def call(self, addr, args=(), ecx=None, count=0):
         esp = STACK + STACK_SIZE - 0x100
