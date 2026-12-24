@@ -9,7 +9,7 @@ DISC_FILTER = "Packed or layout discs (*.rpf *.dlf);;Disc images (*.rpf *.dlf *.
 
 
 class MakePage(Page):
-    title = "Make DLF / RPF"
+    title = "Make DLF / RPF / RVM"
 
     def __init__(self, win):
         super().__init__(win)
@@ -18,7 +18,14 @@ class MakePage(Page):
         self.tabs.addTab(scroll(self.build), "Build from a game folder")
         self.tabs.addTab(scroll(UnpackTab(win, self)), "Unpack an .rpf")
         self.tabs.addTab(scroll(PackTab(win)), "Pack a .dlf into an .rpf")
+        self.master = MasterTab(win)
+        self.tabs.addTab(scroll(self.master), "Master (.rvm)")
         self.lay.addWidget(self.tabs, 1)
+
+    def show_master(self, source):
+        self.master.src.set(source)
+        self.master._src(source)
+        self.tabs.setCurrentIndex(3)
 
     def refresh(self):
         self.build.refresh()
@@ -389,3 +396,164 @@ class PackTab(QWidget):
             self.win.log("[pack] %s -> %s" % (src, dst))
             self.win.rescan_library()
         run_job(self.win, "Packing %s" % os.path.basename(src), work, done)
+
+
+MASTER_SRC_FILTER = ("Disc sources (*.rpf *.dlf *.rvm *.gcm *.iso);;All files (*)")
+
+
+class MasterTab(QWidget):
+    """RVT-R masters the way the SDK's makervm writes them, and unlocked copies."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        lay = QVBoxLayout(self); lay.setContentsMargins(0, 12, 0, 0); lay.setSpacing(14)
+        self.result = banner(""); self.result.hide()
+        lay.addWidget(self.result)
+        c = Card(pad=18, spacing=10)
+        c.lay.addWidget(section("Write an RVT-R master"))
+        c.lay.addWidget(muted("Like the SDK's makervm, byte for byte: a 32 KiB header, then the whole disc, with "
+                              "unused space filled the way Nintendo's masters fill it. A single-layer Wii master is "
+                              "about 4.4 GB; GameCube discs become a .gcm. A game folder is built first with the "
+                              "Build tab's defaults."))
+        f = _form()
+        self.src = PathRow(".rpf, .dlf, a GameCube .iso/.gcm, or another master", filt=MASTER_SRC_FILTER,
+                           on_change=self._src)
+        srow = QHBoxLayout(); srow.setSpacing(8)
+        srow.addWidget(self.src, 1)
+        srow.addWidget(button("Game folder…", fn=self._folder, tip="Master a game folder (sys/ + files/)"))
+        self.dst = PathRow("Output master", mode="save", filt="Wii master (*.rvm);;GameCube master (*.gcm)")
+        self.pw = QLineEdit(); self.pw.setEchoMode(QLineEdit.Password)
+        self.pw.setPlaceholderText("No password")
+        self.pw.setToolTip("makervm -e: scrambles the disc's first 128 KiB with this password "
+                           "(needs makervm.dll from your Revolution SDK)")
+        self.trim = QCheckBox("Stop after the last file instead of filling the whole disc (makervm -q)")
+        f.addRow("Source", srow); f.addRow("Master", self.dst); f.addRow("Password", self.pw)
+        f.addRow("", self.trim)
+        c.lay.addLayout(f)
+        bh = QHBoxLayout()
+        bh.addWidget(button("Write master", "Primary", self.go))
+        self.serve_it = button("Serve it", fn=lambda: self.win.serve_game(self.written)); self.serve_it.hide()
+        bh.addWidget(self.serve_it); bh.addStretch(1)
+        c.lay.addLayout(bh)
+        lay.addWidget(c)
+
+        u = Card(pad=18, spacing=10)
+        u.lay.addWidget(section("Save an unlocked copy"))
+        u.lay.addWidget(muted("A copy of a password-protected master that needs no password, like makervm -d. undev "
+                              "usually works the password out itself; the copy's checksum is checked against the one "
+                              "the master records."))
+        f2 = _form()
+        self.usrc = PathRow("Password-protected .rvm or .gcm", filt="Masters (*.rvm *.gcm);;All files (*)",
+                            on_change=self._usrc)
+        self.udst = PathRow("Unlocked copy", mode="save", filt="Masters (*.rvm *.gcm)")
+        f2.addRow("Master", self.usrc); f2.addRow("Copy", self.udst)
+        u.lay.addLayout(f2)
+        uh = QHBoxLayout(); uh.addWidget(button("Save unlocked copy", "Primary", self.unlock)); uh.addStretch(1)
+        u.lay.addLayout(uh)
+        lay.addWidget(u)
+        lay.addStretch(1)
+        self.written = None
+
+    def _src(self, p):
+        if not p:
+            return
+        gc = False
+        try:
+            from undevlib.discbuild import image_info
+            gc = bool(image_info(p).get("gamecube")) if os.path.isfile(p) else False
+        except Exception:
+            pass
+        import undev
+        self.dst.set(undev.default_master_name(p, gc))
+
+    def _folder(self):
+        p = QFileDialog.getExistingDirectory(self, "Game folder", self.src.text() or os.getcwd())
+        if p:
+            self.src.set(os.path.normpath(p)); self._src(self.src.text())
+
+    def _usrc(self, p):
+        if p:
+            import undev
+            self.udst.set(undev.default_unlocked_name(p))
+
+    def go(self):
+        src, dst, pw, trim = self.src.text(), self.dst.text(), self.pw.text(), self.trim.isChecked()
+        if not src or not dst:
+            self.win.alert("Master", "Choose a source and where to write the master.")
+            return
+        if os.path.abspath(src) == os.path.abspath(dst):
+            self.win.alert("Master", "Write the master to a new file, not over its source.")
+            return
+        if not self._can_open(src):
+            return
+
+        def work(job):
+            import undev
+            return undev.write_master(src, dst, password=pw or None, trim=trim,
+                                      progress=lambda d, t: job.progress.emit(d, t, "Writing"),
+                                      cancel=lambda: job.cancel)
+
+        def done(res):
+            n, kind, gc = res
+            self.written = dst
+            set_banner(self.result, "Wrote %s: %s %s master from a %s%s." % (
+                os.path.basename(dst), human(n), "GameCube" if gc else "Wii", kind,
+                ", password-protected" if pw else ""))
+            self.serve_it.show()
+            self.win.log("[master] %s -> %s" % (src, dst))
+            self.win.rescan_library()
+        run_job(self.win, "Writing %s" % os.path.basename(dst), work, done)
+
+    def _can_open(self, path):
+        """Opens a password-protected master here first, asking for its password if undev can't
+        work it out. False if it can't be opened (or the user cancelled)."""
+        import undev
+        from undevlib.rvmcrypt import RvmLocked
+        if os.path.isdir(path) or os.path.splitext(path)[1].lower() in (".rpf", ".dlf"):
+            return True
+        why = None
+        while True:
+            try:
+                undev.open_image(path)
+                return True
+            except RvmLocked as e:
+                if e.reason == "table":
+                    self.win.alert("Password-protected master", str(e))
+                    return False
+                why = str(e) if why is None else "That password didn't work. Try again:"
+                pw = self.win.ask_rvm_password(path, why)
+                if pw is None:
+                    return False
+                undev.remember_password(path, pw)
+            except OSError as e:
+                self.win.alert("Master", str(e))
+                return False
+
+    def unlock(self):
+        src, dst = self.usrc.text(), self.udst.text()
+        if not src or not dst:
+            self.win.alert("Unlocked copy", "Choose a password-protected master and where to save the copy.")
+            return
+        if os.path.abspath(src) == os.path.abspath(dst):
+            self.win.alert("Unlocked copy", "Save the copy as a new file, not over the master.")
+            return
+        if not self._can_open(src):
+            return
+        win = self.win
+
+        def work(job):
+            import undev
+            return undev.save_unlocked(src, dst, progress=lambda d, t: job.progress.emit(d, t, "Writing"),
+                                       cancel=lambda: job.cancel)
+
+        def done(res):
+            how, note = res
+            msg = "Saved %s: it needs no password (%s)." % (os.path.basename(dst), {
+                "password": "unlocked with the password", "padding": "unlocked without the password",
+                "rebuilt": "disc header rebuilt from the game partition"}.get(how, how))
+            msg += (" Note: " + note) if note else " Its checksum matches the master's."
+            set_banner(self.result, msg)
+            win.log("[unlock] %s -> %s%s" % (src, dst, ("; " + note) if note else ""))
+            win.rescan_library()
+        run_job(win, "Saving %s" % os.path.basename(dst), work, done)

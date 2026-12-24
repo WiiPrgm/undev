@@ -25,16 +25,14 @@ sidebar does the same later.
 | Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads, read speed and the file being read; drive controls: eject/load, change disc, disc errors, pause, real drive speed (see below) |
 | Disc access monitor | Every read, seek and audio-stream block while a disc is served: the file it's in, the offset in that file, how long it took, whether it came from the read-ahead cache, and the error if it failed; a per-file summary (reads, data, first and last read); a map of where on the disc the reads go; a filter; Export CSV… (see below) |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
-| Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
+| Make DLF / RPF / RVM | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf, write an RVT-R master (.rvm), save an unlocked copy of a password-protected master |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
 | Settings | Folders, key files (Wii and dev common key, read from your own files), DI FPGA bitstream, boot on start, reset after loading |
+| Network hub | Find the hubs on the network (an NDEV shared by a Raspberry Pi or another PC) and use one: its games, a disc from this PC, drive controls, resets, sending a disc, its log (see Network hub) |
 | Log | Everything undev did |
 
-The sidebar also has a **proposed** page (network hub). It's a mockup with sample data, so you can approve or reject
-the idea; `--no-mockups` or Settings hides it.
-
 Options: `--no-connect` (don't boot on start), `--no-elevate` (Windows: don't ask for
-administrator rights), `--no-mockups`.
+administrator rights).
 
 ### Simple window
 
@@ -65,6 +63,7 @@ hasn't been tried with undev on hardware yet.
   out of its driver files and checks it against known checksums. **No Nintendo files
   are part of undev**; keep them out of the repository.
 - Optional: the Revolution SDK, for its `rvl.bin` when building discs (see below).
+- Optional: `numpy` (writes masters much faster) and `zeroconf` (mDNS for the network hub).
 - Only for converting retail discs: the Wii common key from your own files (see Retail
   discs). AES comes from the `cryptography` package if it's installed, otherwise from the
   OpenSSL library Python already ships with, so nothing extra is needed.
@@ -115,6 +114,13 @@ python undev.py inspect game.rpf --verify
 python undev.py build FOLDER out.rpf        make a disc from sys/ + files/ (or out.dlf)
 python undev.py unpack game.rpf FOLDER      editable game folder, plus a .dlf that serves it
 python undev.py pack game.dlf out.rpf       one file from a .dlf set
+python undev.py master game.rpf [out.rvm]   RVT-R master, byte for byte what makervm writes
+    [--password PW] [--trim]                (source: game folder, .rpf, .dlf, GameCube .iso, a master)
+python undev.py unlock game.rvm [out.rvm]   copy of a password-protected master that needs no password
+python3 undev.py hub [--password PW]        share this NDEV on the network (see Network hub)
+python undev.py find                        the hubs on the network
+python undev.py remote [HOST] ACTION        use a hub: status, games, serve NAME, serve-local FILE,
+                                            send FILE, stop, eject, errors MODE, pause, speed, swap, reset, log
 python undev.py convert game.iso [--dlf]    retail disc (.iso, .wbfs) -> dev .rpf, or a folder + .dlf
 python undev.py ndev-info                   what undev reads from the NDEV folder and SDK
 python undev.py console                     the console's debug output (OSReport)
@@ -122,12 +128,14 @@ python undev.py games                       the discs in the games folder and it
 ```
 
 `build` options: `--id`, `--title`, `--dual-layer`, `--inner`, `--absolute` (.dlf paths
-for Nintendo's ODEM), `--system-area FILE` (an SDK rvl.bin, .rpf or .rcf).
+for Nintendo's ODEM), `--system-area FILE` (an SDK rvl.bin, .rpf or .rcf). `build` and
+`pack` also write a master when the output ends in `.rvm`. `python undev.py --version`
+shows the version.
 
 ## Disc formats
 
 Nintendo's pipeline is `.ddf` (settings) → `NdevMakeDlf` → `.dlf` + `.dsf` + `.rcf`,
-served by ODEM; `rdpack` packs that into one `.rpf`; `makemaster` turns it into an
+served by ODEM; `rdpack` packs that into one `.rpf`; `makervm` turns it into an
 `.rvm` for RVT-R discs. undev's builder follows the same rules, and rebuilding
 Nintendo's own `.rpf` files with it gives **byte-identical** output.
 
@@ -168,6 +176,30 @@ Nintendo's own `.rpf` files with it gives **byte-identical** output.
   points), so nothing of Nintendo's is part of undev; disc info says how a master was
   opened.
 
+### Writing masters
+
+`undev.py master` (or the Make page's Master tab, or Master… in the library) writes the
+same `.rvm` the SDK's `makervm` does, byte for byte (checked against makervm.dll itself, see
+Tests), from a game folder, an `.rpf`, a `.dlf`, a GameCube image (as a `.gcm`) or another
+master. Like makervm, it writes a 0x8000-byte header and then the whole disc:
+
+- the `.rcf`, the `.dsf` and each file at its place; after each file, zeros up to the next
+  4-byte boundary and 0x1C more;
+- everything else is filled the way Nintendo's masters are: each 32 KiB block comes from a
+  lagged Fibonacci generator seeded from the game ID, the disc number and the block's number
+  (with `numpy` installed this runs at a few hundred MB/s; without it, at about 20 MB/s);
+- the disc is single layer (0x118240000 bytes, so a master is about 4.4 GB) unless the
+  `.dlf`'s end line is past that, then dual layer; GameCube masters are 0x57058000 bytes.
+  `--trim` stops after the last file instead (makervm `-q`);
+- the header holds FF FF 00 00, a CRC-16 of itself, a CRC-16 of the whole disc, the number of
+  discs in the set (the disc header's byte 0x45F) and, with `--password`, the password flag
+  (makervm `-e`; it needs the table from your SDK's makervm.dll).
+
+`undev.py unlock` (or **Save unlocked copy…**) writes a copy of a password-protected master
+that needs no password, as `makervm -d` would, usually without the password (see above). It
+checks the copy against the CRC-16 the master records, so a disc header undev had to rebuild
+is reported if it isn't exactly the original.
+
 ### GameCube discs
 
 The NDEV plays GameCube discs: its System Menu reads the disc ID, sees the GameCube
@@ -196,10 +228,9 @@ No re-signing is ever needed for these formats. The SDK's `rvl.bin` already carr
 dev-signed ticket and TMD with a generic title ID (`00010000-0000`), and Nintendo's
 tools copy it unchanged into every disc; only the disc header and the partition's
 contents change, and with hashing off nothing covers those. The IOS a game runs under
-comes from that TMD (SDK 3.2's names IOS 53). `.rvm` files from `makemaster` are
+comes from that TMD (SDK 3.2's names IOS 53). `.rvm` files from `makervm` are
 already dev-signed (and encrypted) for development hardware, so they're served as they
 are. undev shows a disc's signing in the library and on the Disc drive page.
-Password-protected `.rvm` files (`makemaster -p`) aren't supported.
 
 ### Retail discs
 
@@ -283,6 +314,57 @@ or in undev's folder, or chosen under Settings → Dev common key. It only decry
 blocks that hold the file table, when a disc is opened. A key is only used if it actually
 decrypts the disc, so a Wii's keys.bin and an NDEV's can sit side by side.
 
+## Network hub
+
+A small computer next to the NDEV (a Raspberry Pi works, or any PC) can share it on the
+network. It runs `python3 undev.py hub`, boots the NDEV (and keeps trying while it's off),
+and waits for undev on other computers. Those find it on the **Network hub** page (or with
+`undev.py find`) and can:
+
+- serve a game from the hub's own folder, or change to another one (two-disc games);
+- serve a disc that stays on their own PC: the hub reads it over the network as the console
+  asks for it, 256 KiB at a time (a password-protected master is unlocked on the PC);
+- send a disc image to the hub's folder (checked with SHA-256 when it arrives);
+- use the drive controls, Reset and Console reset, boot the NDEV, and read the hub's log.
+
+Finding a hub: undev asks the local network with a UDP broadcast on port 2626; with the
+`zeroconf` package installed on both sides, hubs are announced over mDNS too; and a typed
+address always works (**Add address…**, e.g. `raspberrypi.local` or `192.168.1.77:2626`),
+also across networks. Give the hub a password (`--password`, `--password-file` or
+`UNDEV_HUB_PASSWORD`): without one, anyone on the network can use the NDEV and add files to
+the hub's games folder. Names that point outside that folder are refused.
+
+On a Raspberry Pi (Raspberry Pi OS):
+
+```
+sudo apt install python3-usb          # pyusb with the system's libusb
+# copy undev and your NDEV-20100303 folder to the Pi, e.g. ~/undev, then:
+cd ~/undev && sudo python3 undev.py setup          # udev rule: no root needed after this
+python3 undev.py hub --password 'something' --games ~/games
+```
+
+To start it when the Pi boots, save this as `/etc/systemd/system/undev-hub.service` (change
+the user and paths), then `sudo systemctl enable --now undev-hub`:
+
+```
+[Unit]
+Description=undev network hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/undev
+Environment=UNDEV_HUB_PASSWORD=something
+ExecStart=/usr/bin/python3 /home/pi/undev/undev.py hub --games /home/pi/games
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The protocol is documented at the top of `undevlib/hub.py` (JSON messages over TCP).
+
 ## Debug output (experimental)
 
 How a dev console prints, from Nintendo's SDK (`euart.a`, `uterm`):
@@ -341,6 +423,17 @@ after every step the bytes sent and how they were split, the errors, the drive s
 head position and the cache (its range, ring positions, read-ahead flag and contents).
 ODEM.exe is read from your NDEV folder's installer; nothing of Nintendo's is part of
 undev. `--steps` and `--seeds` make it run longer.
+
+`python3 test_rvm_master.py [NDEV-FOLDER]` checks master writing and unlocked copies: on its
+own with made-up discs and a made-up table; given your folder (NDEV package and SDK), it runs
+makervm.dll with ODEM's DlfFile.dll in Unicorn (inside a small Win32 stand-in, `emu_win32.py`)
+and checks that undev writes the same files byte for byte: from a `.dlf` and an `.rpf`, with
+passwords, trimmed and full size, GameCube mode, empty files, the disc count and dual-layer
+sizes, and that makervm -d's decoder gives the same file as undev's unlocked copy.
+
+`python3 test_hub.py` runs a hub in front of the simulated NDEV and connects to it over
+TCP: discovery, passwords, serving games from the hub and from the client, drive controls,
+resets, sending files, names outside the games folder, disconnects and `undev.py remote`.
 
 `python3 test_rvm_password.py [NDEV-FOLDER]` checks password-protected masters: with a
 made-up table on its own, and, given the folder with your Revolution SDK, with the real

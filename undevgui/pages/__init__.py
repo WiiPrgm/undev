@@ -7,7 +7,7 @@ from .log import LogPage
 from .debug import DebugPage
 from .library import LibraryPage
 from .monitor import MonitorPage
-from .mockups import NetworkMock
+from .network import NetworkPage
 
 PAGES = [  # (sidebar label, class)
     ("NDEV", NdevPage),
@@ -15,11 +15,11 @@ PAGES = [  # (sidebar label, class)
     ("Disc drive", DrivePage),
     ("Disc access monitor", MonitorPage),
     ("Debug output", DebugPage),
-    ("Make DLF / RPF", MakePage),
+    ("Make DLF / RPF / RVM", MakePage),
     ("NDEV software", SoftwarePage),
     ("Settings", SettingsPage),
+    ("Network hub", NetworkPage),
     ("Log", LogPage),
 ]
 PROPOSED = [  # mockups to approve or reject
-    ("Network hub", NetworkMock),
 ]

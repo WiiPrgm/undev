@@ -28,6 +28,11 @@ Running undev.py with no command opens the window (undevgui/). Commands:
   python undev.py build FOLDER out.rpf|out.dlf   make a disc from sys/ + files/ (no re-signing)
   python undev.py unpack game.rpf FOLDER         editable game folder (+ a .dlf that serves it)
   python undev.py pack game.dlf out.rpf          like Nintendo's rdpack -d
+  python undev.py master game.rpf [out.rvm] [--password PW] [--trim]   RVT-R master, like makervm
+  python undev.py unlock game.rvm [out.rvm]      copy of a password-protected master without the password
+  python3 undev.py hub [--password PW]           share this NDEV on the network (on a Raspberry Pi)
+  python undev.py find                           the hubs on the network
+  python undev.py remote [HOST] status|games|serve NAME|serve-local FILE|send FILE|eject|reset|...
   python undev.py convert game.iso [--dlf]       retail disc (.iso, .wbfs) -> dev .rpf (or folder + .dlf)
   python undev.py ndev-info                      what undev reads from the NDEV folder and SDK
   python undev.py console [--serial COM3]        the console's debug output (OSReport)
@@ -195,7 +200,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-24.1"
+UNDEV_VERSION = "2026-12-24.2"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -3053,7 +3058,17 @@ def cmd_build(args, fw):
     for w in lay.warnings:
         print("warning: " + w)
     print(lay.summary())
-    if args.output.lower().endswith(".dlf"):
+    if os.path.splitext(args.output)[1].lower() in (".rvm", ".gcm"):
+        from undevlib import rvmmaster as rm
+        ps, end = rm.pieces_from_layout(lay)
+        try:
+            n = rm.write_master(ps, args.output, lay.rcf[:0x460], end=end,
+                                table_dirs=list(RVM_TABLE_DIRS) + search_dirs(),
+                                progress=_progress_printer("writing"))
+        except rm.MasterError as e:
+            sys.exit("build failed: %s" % e)
+        print("\nwrote %s (%d bytes, an RVT-R master)" % (args.output, n))
+    elif args.output.lower().endswith(".dlf"):
         for f in db.write_dlf(lay, args.output, absolute=args.absolute):
             print("wrote " + f)
     else:
@@ -3122,12 +3137,328 @@ def cmd_unpack(args, fw):
 
 def cmd_pack(args, fw):
     from undevlib import discbuild as db
+    if os.path.splitext(args.output)[1].lower() in (".rvm", ".gcm"):
+        args.source, args.password, args.trim, args.source_password, args.system_area = args.dlf, None, False, None, None
+        return cmd_master(args, fw)
     try:
         lay = db.layout_from_dlf(args.dlf)
     except (db.BuildError, db.DlfError, OSError) as e:
         sys.exit("pack failed: %s" % e)
     n = db.write_rpf(lay, args.output, progress=_progress_printer("packing"))
     print("\nwrote %s (%d bytes)" % (args.output, n))
+
+
+def master_sources(path, password=None, system_area=None):
+    """What a master is written from: (pieces, end, disc header, gamecube, kind). path: a game
+    folder, .rpf, .dlf, a GameCube or dev Wii image, or another master (password-protected
+    ones are opened the way open_image does)."""
+    from undevlib import rvmmaster as rm, discbuild as db
+    if os.path.isdir(path):
+        src = db.load_game_folder(path, system_area=db.system_area_from(system_area) if system_area else None)
+        if src.system_area is None:
+            sa, _name = default_system_area()
+            if not sa:
+                raise rm.MasterError("no system area: the folder has no disc/rvl.bin and no Revolution SDK was "
+                                     "found (give one with --system-area)")
+            src.system_area = db.system_area_from(sa)
+        lay = db.make_layout(src, db.BuildSettings(keep_boot_id=True))
+        ps, end = rm.pieces_from_layout(lay)
+        return ps, end, lay.rcf[:0x460], False, "game folder"
+    with open(path, "rb") as f:
+        head = f.read(4)
+    ext = os.path.splitext(path)[1].lower()
+    if len(head) == 4 and struct.unpack("<I", head)[0] == RpfImage.MAGIC:
+        ps, end, hdr = rm.pieces_from_rpf(path)
+        return ps, end, hdr, False, ".rpf"
+    if ext == ".dlf":
+        ps, end, hdr, gc = rm.pieces_from_dlf(path)
+        return ps, end, hdr, gc, ".dlf"
+    img = open_image(path, password=password)
+    if not isinstance(img, DiscImage):
+        raise rm.MasterError("%s: a retail disc can't be mastered as it is; convert it to .rpf first "
+                             "(undev.py convert)" % os.path.basename(path))
+    h = img.read(0, 0x460)[0]
+    kind = _disc_magic(h[:0x40])
+    if not kind:
+        raise rm.MasterError("%s doesn't hold a Wii or GameCube disc" % os.path.basename(path))
+    if kind == "wii" and not img.header:
+        info = db.image_info(path)
+        if info.get("retail"):
+            raise rm.MasterError("%s is a retail disc: convert it to .rpf first (undev.py convert), then "
+                                 "master that" % os.path.basename(path))
+    master = img.header == 0x8000
+    piece = rm.ReaderPiece(0, img.data_size, lambda off, n: img.read(off, n)[0], zeros=not master)
+    return [piece], img.data_size, h, kind == "gc", "master" if master else "image"
+
+
+def write_master(source, out, password=None, trim=False, source_password=None, system_area=None,
+                 progress=None, cancel=None):
+    """Write an RVT-R master (.rvm, or .gcm for a GameCube disc) of `source` the way makervm
+    does. Returns (bytes written, kind of source, gamecube)."""
+    from undevlib import rvmmaster as rm
+    ps, end, hdr, gc, kind = master_sources(source, source_password, system_area)
+    n = rm.write_master(ps, out, hdr, end=end, password=password, gamecube=gc, trim=trim,
+                        table_dirs=list(RVM_TABLE_DIRS) + search_dirs(), progress=progress, cancel=cancel)
+    return n, kind, gc
+
+
+def default_master_name(source, gamecube=False):
+    stem = os.path.splitext(os.path.normpath(source))[0]
+    ext = ".gcm" if gamecube else ".rvm"
+    out = stem + ext
+    if os.path.abspath(out) == os.path.abspath(source):
+        out = stem + "-master" + ext
+    return out
+
+
+def save_unlocked(path, out, password=None, progress=None, cancel=None):
+    """A copy of a password-protected master that isn't protected: what makervm -d writes,
+    usually without needing the password. Returns (how it was unlocked, checksum note); the
+    note is None when the copy's CRC-16 matches the one the master's header records."""
+    from undevlib import rvmmaster as rm, rvmcrypt
+    import binascii
+    img = open_image(path, password=password)
+    if not isinstance(img, DiscImage) or img.header != 0x8000 or img.plain is None:
+        raise ValueError("%s isn't a password-protected master" % os.path.basename(path))
+    img.f.seek(0)
+    header = bytearray(img.f.read(0x8000))
+    header[rvmcrypt.FLAG] = 0
+    total, done, crc = img.data_size, 0, 0
+    tmp = out + ".part"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(header)
+            while done < total:
+                if cancel and cancel():
+                    raise ValueError("cancelled")
+                n = min(8 << 20, total - done)
+                d = img.read(done, n)[0]
+                crc = binascii.crc_hqx(d, crc)
+                f.write(d)
+                done += n
+                if progress:
+                    progress(done, total)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    note = rm.check_header(header)
+    if note is None and crc != rm.disc_crc(header):
+        note = ("its CRC-16 doesn't match the one the master records, so undev's rebuilt disc header differs "
+                "from the original; the copy still serves, but it isn't byte for byte what makervm -d would write")
+    elif note:
+        note = "the master's header can't be checked (%s)" % note
+    return img.unlocked_by, note
+
+
+def default_unlocked_name(path):
+    stem, ext = os.path.splitext(path)
+    return stem + "-unlocked" + (ext or ".rvm")
+
+
+def cmd_master(args, fw):
+    from undevlib import rvmmaster as rm, discbuild as db
+    out = args.output
+    try:
+        if not out:
+            _ps, _e, _h, gc, _k = master_sources(args.source, args.source_password, args.system_area)
+            out = default_master_name(args.source, gc)
+        n, kind, gc = write_master(args.source, out, password=args.password, trim=args.trim,
+                                   source_password=args.source_password, system_area=args.system_area,
+                                   progress=_progress_printer("writing"))
+    except (rm.MasterError, db.BuildError, db.DlfError, OSError, RpfError) + _cli_open_errors() as e:
+        sys.exit("master failed: %s" % e)
+    print("\nwrote %s (%d bytes, %s master from a %s%s)" % (
+        out, n, "GameCube" if gc else "Wii", kind, ", password-protected" if args.password is not None else ""))
+
+
+def cmd_unlock(args, fw):
+    from undevlib import rvmmaster as rm
+    out = args.output or default_unlocked_name(args.master)
+    try:
+        how, note = save_unlocked(args.master, out, password=args.password, progress=_progress_printer("writing"))
+    except (ValueError, rm.MasterError) + _cli_open_errors() as e:
+        sys.exit("unlock failed: %s" % e)
+    print("\nwrote %s: no password needed (%s)" % (out, {
+        "password": "unlocked with the password", "padding": "unlocked without the password",
+        "rebuilt": "disc header rebuilt from the game partition"}.get(how, how)))
+    print("warning: " + note if note else "checksum: matches the master's (CRC-16)")
+
+
+class UsbNdev:
+    """The NDEV on this computer's USB ports, as the network hub uses it."""
+
+    def __init__(self, fw):
+        self.fw = fw
+
+    def boot(self, log):
+        return bring_up(self.fw, settle=20.0, log=log)
+
+    def status(self, serving):
+        from undevgui import controller
+        st = controller.read_status(skip_di=serving)
+        return {"found": bool(st), "ready": bool(serving) or controller.ready(st), "chips": st}
+
+    def open_di(self):
+        di = pick(PID_DI)
+        if di is None:
+            raise RuntimeError("DI TO USB isn't running its program: boot the NDEV first")
+        di.open()
+        return di
+
+    def reset(self, console, log):
+        from undevgui import controller
+        controller.reset_console(log, console)
+
+
+def hub_password(args):
+    if getattr(args, "password_file", None):
+        with open(args.password_file, encoding="utf-8") as f:
+            return f.read().strip() or None
+    return getattr(args, "password", None) or os.environ.get("UNDEV_HUB_PASSWORD") or None
+
+
+def cmd_hub(args, fw):
+    from undevlib import hub
+    if os.name == "nt" and _win_elevate_self():
+        return
+    games = os.path.abspath(args.games or SCRIPT_DIR)
+    h = hub.Hub(games, UsbNdev(fw), name=args.name, password=hub_password(args), port=args.port,
+                version=UNDEV_VERSION, discovery=not args.no_discovery)
+    try:
+        h.start(boot=not args.no_boot)
+    except OSError as e:
+        sys.exit("can't listen on port %d: %s" % (args.port, e))
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nstopping")
+    finally:
+        h.stop()
+
+
+def cmd_find(args, fw):
+    from undevlib import hub
+    found = hub.discover(timeout=args.timeout)
+    if not found:
+        print("no hubs answered (start one with: python3 undev.py hub). A hub on another network: "
+              "python undev.py remote ADDRESS status")
+        return
+    for h in found:
+        print("%-20s %s:%d  undev %s%s  %s%s" % (
+            h.get("name"), h["host"], h["port"], h.get("version"), ", password" if h.get("auth") else "",
+            "serving " + h["serving"] if h.get("serving") else ("ready" if h.get("booted") else "NDEV not booted"),
+            "  (%s)" % h["via"] if h.get("via") != "broadcast" else ""))
+
+
+def connect_hub(address, password=None):
+    """A HubClient for 'host[:port]', or the only hub that answers on the network."""
+    from undevlib import hub
+    if not address:
+        found = hub.discover(timeout=1.0)
+        if len(found) != 1:
+            raise hub.HubError("no hub answered on the network" if not found else
+                               "%d hubs answered: give an address (%s)" % (
+                                   len(found), ", ".join("%s:%d" % (h["host"], h["port"]) for h in found)))
+        host, port = found[0]["host"], found[0]["port"]
+    else:
+        host, port = hub.parse_address(address)
+    return hub.HubClient(host, port, password=password)
+
+
+def _print_hub_status(st):
+    s = st.get("serving")
+    print("%s (undev %s): NDEV %s; games in %s" % (st["name"], st["version"], "booting" if st.get("booting") else
+                                                   "ready" if st.get("booted") else "not booted",
+                                                   st["games_folder"]))
+    if s:
+        print("serving %s (%s %s)%s: cover %s, %d reads, %.1f MB%s%s%s" % (
+            s["name"], s["game_id"], s["title"], " from %s" % s["remote"] if s["remote"] else "", s["cover"],
+            s["reads"], s["bytes"] / 1e6, ", paused" if s["paused"] else "",
+            ", disc errors: %s" % s["errors"] if s["errors"] else "", ", real speed" if s["real_speed"] else ""))
+    else:
+        print("not serving")
+    if st.get("clients"):
+        print("clients: " + ", ".join(st["clients"]))
+
+
+def cmd_remote(args, fw):
+    from undevlib import hub
+    try:
+        c = connect_hub(args.address, hub_password(args))
+    except (hub.HubError, OSError) as e:
+        sys.exit("can't connect: %s" % e)
+    a, what = args.action, args.what
+    try:
+        if a == "status":
+            _print_hub_status(c.status())
+        elif a == "games":
+            g = c.games()
+            for x in g["games"]:
+                print("%-8s %-10s %s%s" % (x.get("game_id") or "", x["kind"], x["name"],
+                                           "  (retail: convert it first)" if x.get("retail") else ""))
+            if not g["games"]:
+                print("the hub's games folder has no discs")
+        elif a == "serve":
+            if not what:
+                sys.exit("serve which game? (undev.py remote ADDRESS games)")
+            c.serve(what, real_speed=args.real_speed, reset=not args.no_reset)
+            print("the hub is serving %s" % what)
+        elif a == "serve-local":
+            if not what:
+                sys.exit("serve which file?")
+            img = open_image(find_game(what, args.games))
+            c.serve_local(lambda off, n: img.read(off, n)[0], img.size, os.path.basename(what),
+                          real_speed=args.real_speed, reset=not args.no_reset)
+            print("the hub serves %s from this PC; keep this running (Ctrl+C stops)" % what)
+            try:
+                while True:
+                    time.sleep(2)
+                    st = c.status()
+                    if not st.get("serving") or not st["serving"].get("mine"):
+                        print("the hub stopped serving it")
+                        break
+                    print("\r%d reads, %.1f MB" % (st["serving"]["reads"], st["serving"]["bytes"] / 1e6), end="")
+            except KeyboardInterrupt:
+                c.stop()
+                print("\nstopped")
+        elif a == "send":
+            if not what:
+                sys.exit("send which file?")
+            name = c.upload(what, progress=_progress_printer("sending"), overwrite=args.overwrite)
+            print("\nthe hub has %s" % name)
+        elif a == "stop":
+            print("stopped" if c.stop() else "nothing was being served")
+        elif a == "eject":
+            c.drive("eject_load")
+            print("eject/load")
+        elif a == "errors":
+            mode = {"off": None, "none": None, None: None}.get(what, what)
+            c.drive("errors", mode=mode)
+            print("disc errors: %s" % (mode or "off"))
+        elif a in ("pause", "speed"):
+            on = (what or "on").lower() in ("on", "1", "yes")
+            c.drive("pause" if a == "pause" else "real_speed", on=on)
+            print("%s %s" % ("pause" if a == "pause" else "real drive speed", "on" if on else "off"))
+        elif a == "swap":
+            c.drive("swap", name=what)
+            print("changing disc to %s" % what)
+        elif a == "reset":
+            c.reset(console=args.console)
+            print("console reset" if args.console else "reset")
+        elif a == "boot":
+            print("the NDEV is ready" if c.boot() else "the NDEV didn't come up (see the hub's log)")
+        elif a == "log":
+            for _n, t, line in c.log()["lines"]:
+                print(time.strftime("%H:%M:%S ", time.localtime(t)) + line)
+    except hub.HubError as e:
+        sys.exit("hub: %s" % e)
+    finally:
+        c.close()
 
 
 def open_exi_console():
@@ -3331,6 +3662,7 @@ def main():
     ap.add_argument("--di-fpga", choices=("2009", "2007"), default="2009",
                     help="DI FPGA bitstream: 2009 (64-bit driver) or 2007 (32-bit driver)")
     ap.add_argument("--serial", type=lambda s: int(s, 16), help="NDEV serial (hex) to use")
+    ap.add_argument("--version", action="version", version="undev " + UNDEV_VERSION)
     sub = ap.add_subparsers(dest="cmd")
     g = sub.add_parser("gui", help="open the undev window (also what running undev.py with no command does)")
     g.add_argument("--no-connect", action="store_true", help="don't boot the NDEV on start")
@@ -3378,7 +3710,7 @@ def main():
     i.add_argument("--entries", action="store_true", help=".rpf: list the table")
     b = sub.add_parser("build", help="make an .rpf or .dlf from a game folder (sys/ + files/)")
     b.add_argument("folder", help="folder with sys/ (boot.bin, bi2.bin, apploader.img, main.dol) and files/")
-    b.add_argument("output", help="output .rpf, or .dlf (writes .rcf and .dsf next to it)")
+    b.add_argument("output", help="output .rpf, .dlf (writes .rcf and .dsf next to it) or .rvm (a master)")
     b.add_argument("--system-area", metavar="FILE",
                    help="take disc 0x40000-0x840000 (partition table, dev-signed ticket/TMD) from this "
                         "SDK rvl.bin, .rpf or .rcf (default: the folder's disc/rvl.bin, else the SDK's)")
@@ -3399,9 +3731,44 @@ def main():
                                                   "(default: looked for next to the disc, in the games folder and undev's folder)")
     cv.add_argument("--system-area", metavar="FILE",
                     help="SDK rvl.bin to use (default: the SDK whose IOS matches the game's, else the newest)")
+    ms = sub.add_parser("master", help="write an RVT-R master (.rvm, or .gcm for GameCube) like the SDK's makervm")
+    ms.add_argument("source", help="a game folder, .rpf, .dlf, GameCube .iso/.gcm, or another master")
+    ms.add_argument("output", nargs="?", help="the master to write (default: next to the source, .rvm or .gcm)")
+    ms.add_argument("--password", help="protect it with this password (makervm -e; needs the SDK's makervm.dll)")
+    ms.add_argument("--trim", action="store_true", help="stop after the last file instead of filling the whole "
+                                                        "disc (makervm -q)")
+    ms.add_argument("--source-password", metavar="PW", help="the source's password, if it's a protected master "
+                                                            "undev can't open without it")
+    ms.add_argument("--system-area", metavar="FILE", help="game folder: SDK rvl.bin to use (as for build)")
+    ul = sub.add_parser("unlock", help="save a copy of a password-protected master that needs no password")
+    ul.add_argument("master")
+    ul.add_argument("output", nargs="?", help="default: <name>-unlocked.rvm next to it")
+    ul.add_argument("--password", help="the password, if undev can't open the master without it")
+    hb = sub.add_parser("hub", help="share this NDEV on the network (run it on a Raspberry Pi next to the NDEV)")
+    hb.add_argument("--name", help="what other computers see (default: this computer's name)")
+    hb.add_argument("--port", type=int, default=2626, help="TCP and UDP port (default 2626)")
+    hb.add_argument("--password", help="clients must give this password (or UNDEV_HUB_PASSWORD)")
+    hb.add_argument("--password-file", metavar="FILE", help="read the password from a file")
+    hb.add_argument("--no-boot", action="store_true", help="don't boot the NDEV on start")
+    hb.add_argument("--no-discovery", action="store_true", help="don't answer discovery broadcasts")
+    fd = sub.add_parser("find", help="list the undev hubs on the network")
+    fd.add_argument("--timeout", type=float, default=1.5)
+    rm_ = sub.add_parser("remote", help="use a hub: status, games, serve NAME, serve-local FILE, send FILE, stop, "
+                                        "eject, errors retry|fatal|off, pause on|off, speed on|off, swap NAME, "
+                                        "reset, boot, log")
+    rm_.add_argument("address", nargs="?", help="host[:port] (default: the only hub that answers on the network)")
+    rm_.add_argument("action", choices=("status", "games", "serve", "serve-local", "send", "stop", "eject", "errors",
+                                        "pause", "speed", "swap", "reset", "boot", "log"))
+    rm_.add_argument("what", nargs="?", help="the game, file, mode or on/off")
+    rm_.add_argument("--password", help="the hub's password (or UNDEV_HUB_PASSWORD)")
+    rm_.add_argument("--password-file", metavar="FILE")
+    rm_.add_argument("--real-speed", action="store_true", help="serve: at a real drive's speed")
+    rm_.add_argument("--no-reset", action="store_true", help="serve: don't reset the console")
+    rm_.add_argument("--console", action="store_true", help="reset: ODEM's Console reset")
+    rm_.add_argument("--overwrite", action="store_true", help="send: replace a file the hub already has")
     pk = sub.add_parser("pack", help="pack a .dlf (with its .rcf, .dsf and files) into one .rpf")
     pk.add_argument("dlf")
-    pk.add_argument("output")
+    pk.add_argument("output", help="the .rpf to write (or .rvm for a master)")
     sub.add_parser("ndev-info", help="show what undev reads from the NDEV folder, SDK and NDEV software")
     sub.add_parser("games", help="list the discs in the games folder and its subfolders")
     co = sub.add_parser("console", help="show the console's debug output (OSReport)")
@@ -3424,6 +3791,8 @@ def main():
         fw = FirmwareStore([SCRIPT_DIR, os.path.dirname(SCRIPT_DIR)], args.di_fpga)
     if getattr(args, "image", None):
         args.image = find_game(args.image, args.games)
+    if getattr(args, "master", None):
+        args.master = find_game(args.master, args.games)
     if args.cmd == "extract":
         fw.extract_all(args.out_dir)
     elif args.cmd == "init":
@@ -3445,7 +3814,8 @@ def main():
         {"list": cmd_list, "info": cmd_info, "reset": cmd_reset, "serve": cmd_serve,
          "inspect": cmd_inspect, "setup": cmd_setup, "build": cmd_build, "unpack": cmd_unpack,
          "pack": cmd_pack, "ndev-info": cmd_ndev_info, "console": cmd_console, "games": cmd_games,
-         "convert": cmd_convert}[args.cmd](args, fw)
+         "convert": cmd_convert, "master": cmd_master, "unlock": cmd_unlock, "hub": cmd_hub, "find": cmd_find,
+         "remote": cmd_remote}[args.cmd](args, fw)
 
 
 if __name__ == "__main__":

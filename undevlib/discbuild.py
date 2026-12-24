@@ -657,6 +657,7 @@ def image_info(path):
         if reason:                                  # a password-protected master (rvmcrypt.RvmLocked)
             ext = os.path.splitext(path)[1].lower()
             info["locked"] = reason
+            info["protected"] = True
             info["type"] = "Master image (%s), password-protected" % ext
             info["notes"] = [str(e)[0].upper() + str(e)[1:] + "."]
         return info
@@ -719,6 +720,7 @@ def image_info(path):
             "Password-protected master (makervm -e), opened %s: undev unscrambles its first 128 KiB as it "
             "reads it, so it serves like any other." % how)
         info["type"] += ", password-protected"
+        info["protected"] = True
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
             pd, sh = info["fs_base"], info["fs_shift"]

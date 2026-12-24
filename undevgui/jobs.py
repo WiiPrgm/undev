@@ -22,7 +22,8 @@ class Job(QThread):
             self.done.emit(self.fn(self))
         except BaseException as e:             # backend code may raise SystemExit
             msg = str(e) or e.__class__.__name__
-            if not isinstance(e, (SystemExit, KeyboardInterrupt)) and e.__class__.__name__ not in ("BuildError", "DlfError"):
+            if not isinstance(e, (SystemExit, KeyboardInterrupt)) and e.__class__.__name__ not in (
+                    "BuildError", "DlfError", "MasterError", "RvmLocked", "ValueError"):
                 msg += "\n" + traceback.format_exc(limit=4)
             self.failed.emit(msg)
 

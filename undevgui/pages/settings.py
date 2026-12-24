@@ -78,8 +78,6 @@ class SettingsPage(Page):
         w.lay.addWidget(self._check("Windows: ask for administrator rights when undev starts", "windows/elevate", True,
                                     "Needed to put WinUSB back on the NDEV's chips after they reconnect. "
                                     "Without it, Windows asks each time."))
-        w.lay.addWidget(self._check("Hide the proposed (mockup) pages", "ui/hide_mockups", False,
-                                    "Takes effect the next time undev starts."))
         self.lay.addWidget(w)
         self.lay.addStretch(1)
 

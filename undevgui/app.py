@@ -90,7 +90,7 @@ class MainWindow(QMainWindow):
         self.nav = QButtonGroup(self); self.nav.setExclusive(True)
         self.pages, self.page_labels = [], []
         hide_mock = "--no-mockups" in self.args or self.settings.value("ui/hide_mockups", False, type=bool)
-        groups = [(None, PAGES)] + ([] if hide_mock else [("PROPOSED · MOCKUPS", PROPOSED)])
+        groups = [(None, PAGES)] + ([] if hide_mock or not PROPOSED else [("PROPOSED · MOCKUPS", PROPOSED)])
         for head, pages in groups:
             if head:
                 s = QLabel(head); s.setObjectName("NavSection"); sv.addWidget(s)

@@ -78,9 +78,12 @@ class LibraryPage(Page):
         g = QGridLayout(); g.setSpacing(8)
         self.b_serve = button("Serve", "Primary", self.serve)
         self.b_unpack = button("Unpack…", fn=self.unpack, tip="Unpack this .rpf into an editable game folder")
-        self.b_build = button("Build…", fn=self.build, tip="Open this game on the Make DLF / RPF page")
+        self.b_build = button("Build…", fn=self.build, tip="Open this game on the Make DLF / RPF / RVM page")
         self.b_show = button("Show file", fn=lambda: reveal(self.current["path"]) if self.current else None)
-        for i, b in enumerate((self.b_serve, self.b_show, self.b_unpack, self.b_build)):
+        self.b_master = button("Master…", fn=self.master, tip="Write an RVT-R master (.rvm) of this game")
+        self.b_unlock = button("Save unlocked copy…", fn=self.unlock,
+                               tip="A copy of this password-protected master that needs no password")
+        for i, b in enumerate((self.b_serve, self.b_show, self.b_unpack, self.b_build, self.b_master, self.b_unlock)):
             g.addWidget(b, i // 2, i % 2)
         d.lay.addLayout(g)
         d.lay.addStretch(1)
@@ -197,7 +200,7 @@ class LibraryPage(Page):
 
     def show_details(self):
         g = self.current
-        for b in (self.b_serve, self.b_unpack, self.b_build, self.b_show):
+        for b in (self.b_serve, self.b_unpack, self.b_build, self.b_show, self.b_master, self.b_unlock):
             b.setEnabled(g is not None)
         self.serve_btn.setEnabled(g is not None and g["kind"] != "folder")
         retail = bool(g and (self.state.library_info.get(g["path"]) or {}).get("retail"))
@@ -229,7 +232,8 @@ class LibraryPage(Page):
         served = self.win.last_served().get(os.path.normcase(os.path.abspath(g["path"])))
         rows.append(("Last served", library.ago(served)))
         if info.get("locked") in ("password", "wrong"):
-            rows.append(("Password", "made with makervm -e: undev asks for the password when you serve it"))
+            rows.append(("Password", "made with makervm -e, and undev couldn't work it out: it asks for the password "
+                                     "when you serve it"))
         elif info.get("error"):
             rows.append(("Problem", info["error"]))
         for n in info.get("notes", []):
@@ -239,6 +243,8 @@ class LibraryPage(Page):
         self.b_unpack.setEnabled(g["kind"] == ".rpf")
         self.b_build.setEnabled(g["kind"] in ("folder", ".dlf"))
         self.b_build.setText({"folder": "Build .dlf…", ".dlf": "Pack .rpf…"}.get(g["kind"], "Build…"))
+        self.b_master.setEnabled(not info.get("retail") and not info.get("error"))
+        self.b_unlock.setEnabled(bool(info.get("protected")))
 
     # ---------------------------------------------------------------- actions
     def serve(self):
@@ -255,11 +261,11 @@ class LibraryPage(Page):
     def unpack(self):
         g = self.current
         if g and g["kind"] == ".rpf":
-            make = self.win.pages[self.win.page_labels.index("Make DLF / RPF")]
+            make = self.win.pages[self.win.page_labels.index("Make DLF / RPF / RVM")]
             tab = make.tabs.widget(1).widget()
             tab.src.set(g["path"]); tab.dst.set(os.path.splitext(g["path"])[0])
             make.tabs.setCurrentIndex(1)
-            self.win.goto("Make DLF / RPF")
+            self.win.goto("Make DLF / RPF / RVM")
 
     def build(self):
         g = self.current
@@ -267,7 +273,7 @@ class LibraryPage(Page):
             return
         if (self.state.library_info.get(g["path"]) or {}).get("retail"):
             return self.win.convert_retail(g["path"])
-        make = self.win.pages[self.win.page_labels.index("Make DLF / RPF")]
+        make = self.win.pages[self.win.page_labels.index("Make DLF / RPF / RVM")]
         if g["kind"] == "folder":
             b = make.build
             b.folder.set(g["path"]); b.load_folder(g["path"])
@@ -278,7 +284,27 @@ class LibraryPage(Page):
             tab = make.tabs.widget(2).widget()
             tab.src.set(g["path"]); tab.dst.set(os.path.splitext(g["path"])[0] + ".rpf")
             make.tabs.setCurrentIndex(2)
-        self.win.goto("Make DLF / RPF")
+        self.win.goto("Make DLF / RPF / RVM")
+
+    def _make_page(self):
+        return self.win.pages[self.win.page_labels.index("Make DLF / RPF / RVM")]
+
+    def master(self):
+        g = self.current
+        if g:
+            self._make_page().show_master(g["path"])
+            self.win.goto("Make DLF / RPF / RVM")
+
+    def unlock(self):
+        g = self.current
+        if g:
+            import undev
+            make = self._make_page()
+            tab = make.master
+            tab.usrc.set(g["path"]); tab.udst.set(undev.default_unlocked_name(g["path"]))
+            make.tabs.setCurrentIndex(3)
+            self.win.goto("Make DLF / RPF / RVM")
+            tab.unlock()
 
     def change_folder(self):
         p = QFileDialog.getExistingDirectory(self, "Games folder", self.win.games_folder())
