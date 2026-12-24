@@ -263,9 +263,9 @@ File names work on .rpf, .dlf, GameCube discs and on .rvm and .iso dev discs, ha
 not. A dev disc whose game partition is encrypted (makedevpart can make one, and an .rvm
 built from it stays encrypted) serves as it is, since the console decrypts it, but its file
 names need the dev common key. undev reads it from your own files, never from the repo:
-keys.bin from a BootMii backup of your NDEV's NAND, saved as `ndev-keys.bin` (or
-`dev-keys.bin`, or a 16-byte `dev-common-key.bin`) next to the disc, in the games folder or
-in undev's folder, or chosen under Settings → Dev common key. It only decrypts the few
+`debug_common_key.bin`, either the 16-byte key or keys.bin from a BootMii backup of your
+NDEV's NAND renamed (undev tells them apart by size), next to the disc, in the games folder
+or in undev's folder, or chosen under Settings → Dev common key. It only decrypts the few
 blocks that hold the file table, when a disc is opened. A key is only used if it actually
 decrypts the disc, so a Wii's keys.bin and an NDEV's can sit side by side.
 

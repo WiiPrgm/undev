@@ -71,7 +71,7 @@ def dev_rvm_checks(tmp, game, iso, wrong_keys):
     kdir = os.path.join(tmp, "ndev_keys")
     os.makedirs(kdir)
     kb = bytearray(0x400); kb[0x114:0x124] = dev_key
-    open(os.path.join(kdir, "ndev-keys.bin"), "wb").write(kb)          # an NDEV's BootMii keys.bin
+    open(os.path.join(kdir, "debug_common_key.bin"), "wb").write(kb)   # an NDEV's BootMii keys.bin, renamed
     img = undev.open_image(rvm)
     check(img.header == 0x8000, ".rvm: master header skipped")
     m = db.disc_map(img)
@@ -80,10 +80,18 @@ def dev_rvm_checks(tmp, game, iso, wrong_keys):
     m = db.disc_map(img, retail.key_files([wrong_keys]))
     check(not m.files and "none of the key files" in m.note, "a key file that doesn't decrypt it is refused")
     files = retail.key_files([wrong_keys, kdir])
-    check([os.path.basename(p) for p in files] == ["otp.bin", "ndev-keys.bin"], "ndev-keys.bin is found as a key file")
+    check([os.path.basename(p) for p in files] == ["otp.bin", "debug_common_key.bin"],
+          "debug_common_key.bin is found as a key file")
     m = db.disc_map(img, files)
-    check(m.files == 8 and m.key_file.endswith("ndev-keys.bin") and m.hashed and m.part == P + 0x20000,
+    check(m.files == 8 and m.key_file.endswith("debug_common_key.bin") and m.hashed and m.part == P + 0x20000,
           "with the dev key: %d files, decrypted with %s" % (m.files, os.path.basename(m.key_file or "")))
+    raw = os.path.join(tmp, "raw_key")
+    os.makedirs(raw)
+    open(os.path.join(raw, "debug_common_key.bin"), "wb").write(dev_key)   # just the 16-byte key
+    check(retail.keys_in(os.path.join(raw, "debug_common_key.bin")) == [dev_key]
+          and retail.keys_in(os.path.join(kdir, "debug_common_key.bin")) == [dev_key]
+          and db.disc_map(img, retail.key_files([raw])).files == 8,
+          "debug_common_key.bin works as the 16-byte key or as a renamed keys.bin")
     bad = []
     for off, size, path in lay.files:
         k = min(5, max(0, size - 1))

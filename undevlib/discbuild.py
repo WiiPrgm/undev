@@ -702,7 +702,8 @@ def image_info(path):
         if info["encryption"] and not info["retail"] and type(img).__name__ not in ("RpfImage", "DlfImage"):
             notes.append("Encrypted game partition: serves as it is (the console decrypts it). For its file "
                          "names in the Disc access monitor, undev needs the dev common key: keys.bin from a "
-                         "BootMii backup of your NDEV's NAND (as ndev-keys.bin next to undev, or set in Settings).")
+                         "BootMii backup of your NDEV's NAND, saved as debug_common_key.bin next to undev (or "
+                         "set in Settings).")
         info["notes"] = notes
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
@@ -821,9 +822,9 @@ def _dol_size(b):
     return max([0x100] + [o + s for o, s in zip(offs, sizes) if o and s])
 
 
-ENCRYPTED_HELP = ("the game partition is encrypted: for file names, put the key file for it where undev "
-                  "looks for keys (keys.bin from a BootMii backup of your NDEV's NAND for a dev disc, or "
-                  "set it in Settings)")
+ENCRYPTED_HELP = ("the game partition is encrypted: for file names, put debug_common_key.bin (the dev "
+                  "common key, or keys.bin from a BootMii backup of your NDEV's NAND, renamed) next to undev "
+                  "or in the games folder, or set it in Settings")
 
 
 def disc_map(img, key_files=()):

@@ -10,9 +10,9 @@ with a .dlf.
 The common key is Nintendo's and undev doesn't include it. It's read from your own
 files: keys.bin from a BootMii NAND backup, otp.bin, or a 16-byte common-key.bin (the
 name Wiimms ISO Tools uses). A key is only used if it actually decrypts the disc. The same
-goes for the dev common key that encrypted dev discs (an .rvm, say) use: an NDEV's own
-keys.bin (from a BootMii backup of its NAND) holds it, and undev uses it only to show those
-discs' file names (partition_reader below).
+goes for the dev (debug) common key that encrypted dev discs (an .rvm, say) use, read from
+debug_common_key.bin (the 16-byte key, or an NDEV's keys.bin from a BootMii backup of its
+NAND, renamed); undev uses it only to show those discs' file names (partition_reader below).
 
 Partition data comes in 0x8000-byte clusters: 0x400 bytes of hashes, then 0x7C00 bytes
 of data, AES-128-CBC encrypted with the title key and the IV at cluster offset 0x3D0.
@@ -31,9 +31,9 @@ KEY_NAMES = {"keys.bin": 0x114,            # BootMii NAND backup: the OTP starts
              "otp.bin": 0x14,
              "common-key.bin": 0, "common_key.bin": 0, "ckey.bin": 0,
              "korean-key.bin": 0, "korean_key.bin": 0, "kkey.bin": 0,
-             # an NDEV's keys (the dev common key), under a name that can sit beside a Wii's
-             "ndev-keys.bin": 0x114, "dev-keys.bin": 0x114, "ndev-otp.bin": 0x14,
-             "dev-common-key.bin": 0, "dev_common_key.bin": 0}
+             # the dev (debug) common key, under a name that can sit beside a Wii's keys.bin:
+             # the 16-byte key, or an NDEV's keys.bin / otp.bin renamed (told apart by size)
+             "debug_common_key.bin": None}
 NO_KEY_HELP = ("undev reads the Wii common key from your own files and doesn't include it. Put keys.bin "
                "from a BootMii NAND backup (or a 16-byte common-key.bin) in undev's folder or the games "
                "folder, or point Settings (or --key) at it. Or extract the disc with Dolphin (right-click "
