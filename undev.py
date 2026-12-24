@@ -3326,8 +3326,17 @@ def cmd_hub(args, fw):
     if os.name == "nt" and _win_elevate_self():
         return
     games = os.path.abspath(args.games or SCRIPT_DIR)
+
+    def out(line):                  # straight through, so a log file or the systemd journal is current
+        print(time.strftime("%Y-%m-%d %H:%M:%S ") + line if args.timestamps else line, flush=True)
     h = hub.Hub(games, UsbNdev(fw), name=args.name, password=hub_password(args), port=args.port,
-                version=UNDEV_VERSION, discovery=not args.no_discovery)
+                version=UNDEV_VERSION, discovery=not args.no_discovery, out=out)
+    if os.name != "nt":
+        import signal
+
+        def stop(signum, frame):    # systemctl stop / kill: shut down cleanly, as with Ctrl+C
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, stop)
     try:
         h.start(boot=not args.no_boot)
     except OSError as e:
@@ -3336,7 +3345,7 @@ def cmd_hub(args, fw):
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\nstopping")
+        out("[hub] stopping")
     finally:
         h.stop()
 
@@ -3751,6 +3760,8 @@ def main():
     hb.add_argument("--password-file", metavar="FILE", help="read the password from a file")
     hb.add_argument("--no-boot", action="store_true", help="don't boot the NDEV on start")
     hb.add_argument("--no-discovery", action="store_true", help="don't answer discovery broadcasts")
+    hb.add_argument("--timestamps", action="store_true", help="put the date and time on each log line "
+                                                              "(for a log file; the systemd journal adds its own)")
     fd = sub.add_parser("find", help="list the undev hubs on the network")
     fd.add_argument("--timeout", type=float, default=1.5)
     rm_ = sub.add_parser("remote", help="use a hub: status, games, serve NAME, serve-local FILE, send FILE, stop, "

@@ -343,8 +343,16 @@ cd ~/undev && sudo python3 undev.py setup          # udev rule: no root needed a
 python3 undev.py hub --password 'something' --games ~/games
 ```
 
-To start it when the Pi boots, save this as `/etc/systemd/system/undev-hub.service` (change
-the user and paths), then `sudo systemctl enable --now undev-hub`:
+The hub needs no screen, keyboard or window (it doesn't load PySide6), so the Pi can run
+headless and be set up over SSH. Once it runs, nothing needs watching: it boots the NDEV when
+it's switched on, keeps trying while it's off, boots it again after it's power-cycled, and
+`systemctl stop` or Ctrl+C shut it down cleanly. Started by hand in an SSH session, it stops
+when you log out, so either keep it running with
+`nohup python3 undev.py hub --password 'something' --timestamps > hub.log 2>&1 &`
+(follow it with `tail -f hub.log`), or, better, let systemd start it whenever the Pi boots:
+save this as `/etc/systemd/system/undev-hub.service` (change the user and paths), then
+`sudo systemctl enable --now undev-hub`; `journalctl -u undev-hub -f` shows its log and
+`sudo systemctl restart undev-hub` restarts it:
 
 ```
 [Unit]
