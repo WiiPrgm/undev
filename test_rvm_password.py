@@ -40,6 +40,23 @@ def make_master(path, disc, password, table, ext_header=None):
         f.write(bytes(hdr) + bytes(d))
 
 
+def wii_dev_disc(size=0x400000, seed=5):
+    """A Wii dev disc laid out like Nintendo's tools make them: the disc header is the game
+    partition's boot.bin (first 0x420 bytes), then zeros up to the partition table."""
+    rnd = random.Random(seed)
+    d = bytearray(rnd.getrandbits(8 * size).to_bytes(size, "little"))
+    boot = bytearray(rnd.getrandbits(8 * 0x440).to_bytes(0x440, "little"))
+    boot[0:6] = b"RABAZZ"
+    boot[0x18:0x1C] = rvmcrypt.WII_MAGIC
+    boot[0x20:0x60] = b"Padded sample".ljust(0x40, b"\0")
+    boot[0x60], boot[0x61] = 1, 1                          # hashing and encryption off
+    d[0:0x40000] = bytes(boot[:0x420]) + bytes(0x40000 - 0x420)
+    d[0x40000:0x40028] = struct.pack(">II", 1, 0x40020 >> 2) + bytes(0x18) + struct.pack(">II", 0x50000 >> 2, 0)
+    d[0x50000 + 0x2B8:0x50000 + 0x2BC] = struct.pack(">I", 0x20000 >> 2)
+    d[0x70000:0x70440] = boot
+    return bytes(d)
+
+
 def format_checks(tmp, table, label):
     rvmcrypt.set_table(table)
     nt.RVM_PASSWORDS.clear()
@@ -76,7 +93,7 @@ def format_checks(tmp, table, label):
           "%s: disc info before the password: locked, says why" % label)
     nt.remember_password(rvm, "Secret-42")
     info = image_info(rvm)
-    check(info.get("game_id") == "RABAZZ" and any("unlocked" in n for n in info.get("notes", [])),
+    check(info.get("game_id") == "RABAZZ" and any("opened with its password" in n for n in info.get("notes", [])),
           "%s: with the password remembered, disc info reads the game (RABAZZ)" % label)
 
     # a GameCube master, Japanese password (cp932, as makervm got it on a Japanese Windows)
@@ -86,6 +103,38 @@ def format_checks(tmp, table, label):
     check(library.disc_type(gcm) == "locked", "%s: the library lists a locked .gcm" % label)
     img = nt.open_image(gcm, password="パスワード")
     check(img.read(0, 6)[0] == b"GZZE01", "%s: .gcm with a Japanese password unlocks" % label)
+
+    # without the password: the zero padding gives the pad away
+    nt.RVM_PASSWORDS.clear()
+    wdisc = wii_dev_disc()
+    wrvm = os.path.join(tmp, "Padded.rvm")
+    make_master(wrvm, wdisc, b"a long and secret password", table)
+    img = nt.open_image(wrvm)
+    check(img.unlocked_by == "padding" and img.read(0, len(wdisc))[0] == wdisc,
+          "%s: a Wii master opens without its password, byte for byte (from its zero padding)" % label)
+    pgcm = os.path.join(tmp, "Padded.gcm")
+    make_master(pgcm, gdisc, b"another one", table)
+    img = nt.open_image(pgcm)
+    check(img.unlocked_by == "padding" and img.read(0, len(gdisc))[0] == bytes(gdisc),
+          "%s: so does a GameCube master" % label)
+    img = nt.open_image(wrvm, password="a long and secret password")
+    check(img.unlocked_by == "password", "%s: a password that's given is still used first" % label)
+    info = image_info(wrvm)
+    check(info.get("game_id") == "RABAZZ" and any("without the password" in n for n in info.get("notes", [])),
+          "%s: disc info says it was opened without the password" % label)
+    # without makervm.dll: a Wii disc header is rebuilt from the game partition
+    rvmcrypt.set_table(False)
+    img = nt.open_image(wrvm)
+    check(img.unlocked_by == "rebuilt" and img.read(0, len(wdisc))[0] == wdisc,
+          "%s: without makervm.dll, the Wii disc header is rebuilt from the partition (here exactly)" % label)
+    try:
+        nt.open_image(pgcm)
+        check(False, "a GameCube master without makervm.dll must fail")
+    except rvmcrypt.RvmLocked as e:
+        check(e.reason == "table" and "makervm.dll" in str(e),
+              "%s: a GameCube master without makervm.dll says it needs it" % label)
+    rvmcrypt.set_table(table)
+    nt.remember_password(rvm, "Secret-42")
 
     # serving: the console reads the unscrambled disc ID
     fake = tm.FakeDIBridge()
@@ -230,8 +279,12 @@ def main():
                 env = dict(os.environ, REVOLUTION_SDK_ROOT=os.path.dirname(os.path.dirname(os.path.dirname(dll))))
                 r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "undev.py"), "inspect", rvm,
                                     "--password", "Secret-42"], capture_output=True, text=True, env=env)
-                check(r.returncode == 0 and "RABAZZ" in r.stdout and "password-protected (unlocked)" in r.stdout,
+                check(r.returncode == 0 and "RABAZZ" in r.stdout and "unlocked with the password" in r.stdout,
                       "undev.py inspect --password unlocks it")
+                r2 = subprocess.run([sys.executable, "-I", os.path.join(HERE, "undev.py"), "inspect",
+                                     os.path.join(sub, "Padded.rvm")], capture_output=True, text=True, env=env)
+                check(r2.returncode == 0 and "unlocked without the password" in r2.stdout,
+                      "undev.py inspect opens a padded master with no password")
                 r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "undev.py"), "inspect", rvm],
                                    capture_output=True, text=True, env=env)
                 check(r.returncode != 0 and "--password" in r.stderr, "without --password, inspect says to give one")

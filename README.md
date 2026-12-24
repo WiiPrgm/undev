@@ -153,14 +153,20 @@ Nintendo's own `.rpf` files with it gives **byte-identical** output.
 - **`.rvm`/`.gcm`**: master images; served after their 0x8000-byte header, like ODEM.
   undev checks where the disc header actually is, so a raw `.gcm` (what Dolphin and
   most dumpers write) is served from its first byte instead.
-- **Password-protected `.rvm`/`.gcm`** (made with `makervm -e <password>`): undev asks for
-  the password (the window prompts; on the command line, `serve` and `inspect` take
-  `--password`) and serves them like any other. ODEM can't: it sends the scrambled bytes.
-  makervm scrambles only the first 128 KiB of the disc, in 256-byte units, with the
-  password and a table inside the SDK's makervm.dll; undev reads that table from
-  makervm.dll in your Revolution SDK (next to undev, in the NDEV folder, or wherever
-  `REVOLUTION_SDK_ROOT` points), so nothing of Nintendo's is part of undev. Passwords
-  are kept for the session only, never saved.
+- **Password-protected `.rvm`/`.gcm`** (made with `makervm -e <password>`): undev serves
+  them like any other, usually without the password. ODEM can't: it sends the scrambled
+  bytes. makervm scrambles only the first 128 KiB of the disc, in 256-byte units, with a
+  256-byte XOR pad made from the password and a table inside the SDK's makervm.dll. The
+  pad is the same for every unit, and that area nearly always has a unit of zero padding
+  (on a Wii disc, everything after the 0x440-byte disc header is zeros), so undev works
+  the pad out from it and checks that it turns the start into a disc header. Without
+  makervm.dll, a Wii disc header is rebuilt from the game partition's boot.bin (the
+  partition isn't scrambled). Only if both fail does undev ask for the password (the window
+  prompts; on the command line `serve` and `inspect` take `--password`; passwords are kept
+  for the session only, never saved). The table is read from makervm.dll in your
+  Revolution SDK (next to undev, in the NDEV folder, or wherever `REVOLUTION_SDK_ROOT`
+  points), so nothing of Nintendo's is part of undev; disc info says how a master was
+  opened.
 
 ### GameCube discs
 

@@ -195,7 +195,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.12"
+UNDEV_VERSION = "2026-12-24.1"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1425,6 +1425,7 @@ class DiscImage:
         self.data_size = self.f.tell() - header
         self.size = disc_size if disc_size else self.data_size
         self.plain = None       # a password-protected master's first 0x20000 bytes, unscrambled
+        self.unlocked_by = None  # how: 'password', 'padding' or 'rebuilt' (see _unlock_master)
 
     def read(self, offset, length):
         """Returns (data, ok).  Bytes past the end of the file are zeros."""
@@ -1442,7 +1443,10 @@ class DiscImage:
 
     def describe(self):
         lines = ["raw image, %d bytes of data, header skip %#x%s" % (
-            self.data_size, self.header, ", password-protected (unlocked)" if self.plain is not None else "")]
+            self.data_size, self.header, ", password-protected (unlocked%s)" % {
+                "password": " with the password", "padding": " without the password",
+                "rebuilt": ": disc header rebuilt from the game partition"}.get(self.unlocked_by, "")
+            if self.plain is not None else "")]
         h = self.read(0, 0x40)[0]
         kind = _disc_magic(h)
         if kind:
@@ -1684,21 +1688,72 @@ def open_image(path, header=None, disc_size=None, password=None):
 
 
 def _unlock_master(img, path, password, rvmcrypt):
+    """Unscramble a password-protected master's first 0x20000 bytes (img.plain). In order: a
+    password given or remembered, then without one: the zero-padding pad (needs makervm.dll's
+    table), then, without the table, a Wii disc header rebuilt from the game partition. Sets
+    img.unlocked_by to 'password', 'padding' or 'rebuilt'; RvmLocked if none works."""
     name = os.path.basename(path)
     pw = password if password is not None else RVM_PASSWORDS.get(_pw_key(path))
-    if pw is None:
-        raise rvmcrypt.RvmLocked("%s is password-protected (makervm -e): give its password "
-                                 "(--password, or undev asks for it in the window)" % name, "password")
     table = rvmcrypt.find_table(list(RVM_TABLE_DIRS) + search_dirs())
-    if table is None:
-        raise rvmcrypt.RvmLocked("%s is password-protected, and undev needs makervm.dll from your Revolution SDK "
-                                 "(X86/bin) to unlock it: put the SDK next to undev or in the NDEV folder" % name,
-                                 "table")
     img.f.seek(img.header)
-    plain = rvmcrypt.unlock(img.f.read(rvmcrypt.SIZE), pw, table)
+    scrambled = img.f.read(rvmcrypt.SIZE)
+    plain, how = None, None
+    if table is not None:
+        if pw is not None:
+            plain, how = rvmcrypt.unlock(scrambled, pw, table), "password"
+        if plain is None:
+            plain, how = rvmcrypt.unlock_without_password(scrambled, table), "padding"
+    else:
+        plain, how = _rebuild_wii_start(img, path), "rebuilt"
     if plain is None:
-        raise rvmcrypt.RvmLocked("wrong password for %s" % name, "wrong")
+        if table is None:
+            raise rvmcrypt.RvmLocked("%s is password-protected, and undev needs makervm.dll from your Revolution "
+                                     "SDK (X86/bin) to open it: put the SDK next to undev or in the NDEV folder"
+                                     % name, "table")
+        raise rvmcrypt.RvmLocked(("wrong password for %s" % name) if pw is not None else
+                                 ("%s is password-protected (makervm -e) and undev couldn't open it without the "
+                                  "password: give it (--password, or undev asks in the window)" % name),
+                                 "wrong" if pw is not None else "password")
     img.plain = plain[:max(0, min(len(plain), img.data_size))]
+    img.unlocked_by = how
+
+
+def _rebuild_wii_start(img, path):
+    """A Wii master's first 0x20000 bytes without makervm.dll: the disc header is the game
+    partition's boot.bin (its first 0x420 bytes; the rest of the area is zeros on the discs
+    Nintendo's tools make), and the partition itself isn't scrambled. None if it isn't a Wii
+    disc or boot.bin can't be read (an encrypted partition needs a key file)."""
+    from undevlib.rvmcrypt import SIZE, WII_MAGIC
+    try:
+        t = img.read(0x40000, 0x20)[0]
+        pofs = None
+        for g in range(4):
+            cnt, tab = struct.unpack(">II", t[8 * g:8 * g + 8])
+            ents = img.read(tab << 2, 8 * min(cnt, 64))[0] if cnt and tab << 2 >= SIZE else b""
+            for k in range(0, len(ents), 8):
+                po, typ = struct.unpack(">II", ents[k:k + 8])
+                if typ == 0 and pofs is None and po << 2 >= SIZE:
+                    pofs = po << 2
+        if pofs is None:
+            return None
+        part = pofs + (struct.unpack(">I", img.read(pofs + 0x2B8, 4)[0])[0] << 2)
+        boot = None
+        for at in (0, 0x400):                       # hashing off / on
+            b = img.read(part + at, 0x440)[0]
+            if b[0x18:0x1C] == WII_MAGIC:
+                boot = b
+                break
+        if boot is None:                            # an encrypted partition: try the key files
+            from undevlib import retail
+            dirs = [os.path.dirname(os.path.abspath(path))] + list(RVM_TABLE_DIRS) + search_dirs()
+            tk, _ = retail.unlock_partition(lambda o, n: img.read(o, n)[0], pofs, part, retail.key_files(dirs))
+            if tk is not None:
+                boot = retail.partition_reader(lambda o, n: img.read(o, n)[0], part, tk)(0, 0x440)
+        if boot is None or boot[0x18:0x1C] != WII_MAGIC:
+            return None
+        return boot[:0x420] + bytes(SIZE - 0x420)
+    except Exception:
+        return None
 
 
 def _disc_magic(h):

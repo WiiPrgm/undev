@@ -12,6 +12,13 @@ The 256-byte table is part of Nintendo's makervm.dll, so undev doesn't include i
 it from makervm.dll in your Revolution SDK (X86/bin), checks it against TABLE_SHA256, and
 uses it only to undo the scrambling. A password is right when the disc header it gives
 has a Wii or GameCube disc magic.
+
+The password isn't needed, though (open() below): it only makes a 256-byte XOR pad that is
+the same for every unit, so one unit whose contents are known gives the pad. The scrambled
+area nearly always has a unit of zero padding (on a Wii disc, all of it after the 0x440-byte
+disc header is zeros), so undev tries each unit as zeros and keeps the pad that turns the
+first unit into a disc header. Without makervm.dll, a Wii disc header can be rebuilt from
+the game partition's boot.bin instead (the partition isn't scrambled), see undev.py.
 """
 import glob, hashlib, os
 
@@ -21,7 +28,7 @@ UNIT = 0x100
 TABLE_SHA256 = "d88cbaf7ebfcf17acc32221132e116429a2bfbc0885144d3bea6af0a374bfeff"
 WII_MAGIC, GC_MAGIC = b"\x5d\x1c\x9e\xa3", b"\xc2\x33\x9f\x3d"
 
-_table = None                 # set by find_table() or set_table()
+_table = None                 # set by find_table() or set_table(); False: act as if there's none
 
 
 class RvmLocked(Exception):
@@ -54,6 +61,8 @@ def table_from_dll(path):
 def find_table(dirs, extra=None):
     """The table from makervm.dll in a Revolution SDK near `dirs` (or the file `extra`)."""
     global _table
+    if _table is False:
+        return None
     if _table is not None:
         return _table
     from .ndevinfo import find_sdks
@@ -73,7 +82,8 @@ def find_table(dirs, extra=None):
 
 
 def set_table(t):
-    """Use table t (tests use a made-up one); None goes back to looking for makervm.dll."""
+    """Use table t (tests use a made-up one); None goes back to looking for makervm.dll;
+    False acts as if makervm.dll can't be found."""
     global _table
     _table = t
 
@@ -93,7 +103,11 @@ def _keystream(password, table):
 def decrypt(data, password, table, start=0):
     """Undo makervm's scrambling of `data`, the disc bytes from offset `start` (both whole
     256-byte units). password: bytes."""
-    ks = _keystream(password, table)
+    return decrypt_pad(data, _keystream(password, table), table, start)
+
+
+def decrypt_pad(data, ks, table, start=0):
+    """decrypt() with the 256-byte pad itself instead of the password that makes it."""
     out = bytearray(len(data))
     for base in range(0, len(data) - len(data) % UNIT, UNIT):
         idx = (start + base) // UNIT
@@ -117,6 +131,26 @@ def encrypt(data, password, table, start=0):
     return bytes(out)
 
 
+def _is_header(h):
+    return h[0x18:0x1C] == WII_MAGIC or h[0x1C:0x20] == GC_MAGIC
+
+
+def recover_pad(scrambled, table):
+    """The pad, found without the password: assume a unit is all zeros, work out the pad that
+    makes it so, and keep it if it turns the first unit into a disc header. None if no unit
+    gives one."""
+    head, tried = scrambled[:UNIT], set()
+    for u in range(len(scrambled) // UNIT - 1, 0, -1):          # the padding is at the end
+        unit = scrambled[u * UNIT:(u + 1) * UNIT]
+        ks = bytes(unit[(u + j) & 0xFF] ^ table[(u + j) & 0xFF] ^ ((u + j) & 0xFF) for j in range(UNIT))
+        if ks in tried:
+            continue
+        tried.add(ks)
+        if _is_header(decrypt_pad(head, ks, table)):
+            return ks
+    return None
+
+
 def _encodings(password):
     if isinstance(password, bytes):
         return [password]
@@ -135,7 +169,12 @@ def unlock(scrambled, password, table):
     """The first SIZE disc bytes in the clear, or None if the password doesn't fit."""
     head = scrambled[:UNIT]
     for pw in _encodings(password):
-        h = decrypt(head, pw, table)
-        if h[0x18:0x1C] == WII_MAGIC or h[0x1C:0x20] == GC_MAGIC:
+        if _is_header(decrypt(head, pw, table)):
             return decrypt(scrambled, pw, table)
     return None
+
+
+def unlock_without_password(scrambled, table):
+    """The first SIZE disc bytes in the clear using recover_pad, or None."""
+    ks = recover_pad(scrambled, table)
+    return decrypt_pad(scrambled, ks, table) if ks is not None else None

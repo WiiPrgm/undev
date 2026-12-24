@@ -711,9 +711,13 @@ def image_info(path):
                          "set in Settings).")
         info["notes"] = notes
     if getattr(img, "plain", None) is not None:
+        how = {"password": "with its password",
+               "padding": "without the password (worked out from the disc's zero padding)",
+               "rebuilt": "without the password: its disc header was rebuilt from the game partition (makervm.dll "
+                          "wasn't found to unscramble the original)"}.get(getattr(img, "unlocked_by", None), "")
         info.setdefault("notes", []).append(
-            "Password-protected master (makervm -e), unlocked: undev unscrambles its first 128 KiB as it "
-            "reads it, so it serves like any other.")
+            "Password-protected master (makervm -e), opened %s: undev unscrambles its first 128 KiB as it "
+            "reads it, so it serves like any other." % how)
         info["type"] += ", password-protected"
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
