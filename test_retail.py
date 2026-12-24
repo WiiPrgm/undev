@@ -57,6 +57,49 @@ def fake_retail_iso(folder, path, common_key):
     return bytes(disc)
 
 
+def dev_rvm_checks(tmp, game, iso, wrong_keys):
+    """An encrypted dev disc as an .rvm (master header, dev-signed ticket, made-up dev key):
+    the disc map shows its files once a key file decrypts it, and says what it needs if not."""
+    import undev
+    dev_key = bytes(range(0x30, 0x40))
+    lay = db.make_layout(db.load_game_folder(game), db.BuildSettings(keep_boot_id=True, outer=False))
+    disc = bytearray(fake_retail_iso(game, os.path.join(tmp, "dev.iso"), dev_key))
+    disc[P + 0x140:P + 0x15A] = b"Root-CA00000002-XS00000006"           # dev-signed ticket
+    rvm = os.path.join(tmp, "Dev Game.rvm")
+    with open(rvm, "wb") as f:
+        f.write(bytes(0x8000) + disc)                                  # master header first
+    kdir = os.path.join(tmp, "ndev_keys")
+    os.makedirs(kdir)
+    kb = bytearray(0x400); kb[0x114:0x124] = dev_key
+    open(os.path.join(kdir, "ndev-keys.bin"), "wb").write(kb)          # an NDEV's BootMii keys.bin
+    img = undev.open_image(rvm)
+    check(img.header == 0x8000, ".rvm: master header skipped")
+    m = db.disc_map(img)
+    check(not m.files and "encrypted" in m.note and "keys.bin" in m.note,
+          "encrypted dev disc, no key: the map says what it needs (%s)" % m.note)
+    m = db.disc_map(img, retail.key_files([wrong_keys]))
+    check(not m.files and "none of the key files" in m.note, "a key file that doesn't decrypt it is refused")
+    files = retail.key_files([wrong_keys, kdir])
+    check([os.path.basename(p) for p in files] == ["otp.bin", "ndev-keys.bin"], "ndev-keys.bin is found as a key file")
+    m = db.disc_map(img, files)
+    check(m.files == 8 and m.key_file.endswith("ndev-keys.bin") and m.hashed and m.part == P + 0x20000,
+          "with the dev key: %d files, decrypted with %s" % (m.files, os.path.basename(m.key_file or "")))
+    bad = []
+    for off, size, path in lay.files:
+        k = min(5, max(0, size - 1))
+        c, w = divmod(off + k, retail.DATA)
+        hit = m.lookup(m.part + c * retail.CLUSTER + retail.HASHES + w)
+        name = os.path.relpath(path, os.path.join(game, "files")).replace(os.sep, "/")
+        if size and (not hit or hit[:3] != (name, "file", k)):
+            bad.append((name, hit))
+    check(not bad, "every file's disc offset maps back to it through the hash blocks %s" % (bad or ""))
+    check(m.lookup(m.part + 0x10) == ("hashes", "hashes", 0) and m.lookup(m.part + 0x400)[0] == "boot.bin",
+          "hash blocks and boot.bin are told apart")
+    info = db.image_info(rvm)
+    check(info["encryption"] and not info["retail"] and any("dev common key" in n for n in info["notes"]),
+          "disc info notes that file names need the dev common key")
+
+
 def make_wbfs(iso, path, split=300001):
     """A one-game .wbfs (512-byte sectors, 32 KiB blocks, blocks stored in reverse order,
     empty ones left out), split into .wbfs/.wbf1/... like a FAT32 copy."""
@@ -193,6 +236,7 @@ def main():
                            capture_output=True, text=True)
         check(r.returncode != 0 and "retail-signed" in r.stderr and "convert" in r.stderr,
               "undev.py serve on a retail disc says to convert it")
+        dev_rvm_checks(tmp, game, iso, keys_a)
         print("all retail conversion checks passed")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

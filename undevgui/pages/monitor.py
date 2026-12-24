@@ -371,8 +371,9 @@ class MonitorPage(Page):
             self.buckets = [0] * BUCKETS
             self.map_note.setText("reading the disc's file system…")
             gen, img = self.gen, emu.img
+            keys = self.win.key_files(getattr(img, "path", None))
             from undevlib.discbuild import disc_map
-            background(self.win, lambda job: disc_map(img), log=False,
+            background(self.win, lambda job: disc_map(img, keys), log=False,
                        on_done=lambda m: self._map_ready(gen, m),
                        on_fail=lambda e: self.map_note.setText("can't map the disc: " + e.split("\n")[0]))
         new = []
@@ -451,7 +452,8 @@ class MonitorPage(Page):
     def _map_ready(self, gen, m):
         self.maps[gen] = m
         if gen == self.gen:
-            self.map_note.setText(m.note or "%d files" % m.files)
+            self.map_note.setText(m.note or ("%d files" % m.files) + (
+                " · decrypted with %s" % os.path.basename(m.key_file) if m.key_file else ""))
             self.axis = Axis.from_map(m, self.disc_size)
             self._rebucket()
         for ev in self.pending_map.pop(gen, []):

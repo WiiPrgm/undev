@@ -698,7 +698,11 @@ def image_info(path):
             notes.append("Dev-signed: serves as-is, no re-signing needed.")
         if ext == ".rvm":
             notes.append("RVT-R master: served after its 0x8000-byte header. A password-protected "
-                         ".rvm (makemaster -p) isn't supported.")
+                         ".rvm (makervm -e) isn't supported.")
+        if info["encryption"] and not info["retail"] and type(img).__name__ not in ("RpfImage", "DlfImage"):
+            notes.append("Encrypted game partition: serves as it is (the console decrypts it). For its file "
+                         "names in the Disc access monitor, undev needs the dev common key: keys.bin from a "
+                         "BootMii backup of your NDEV's NAND (as ndev-keys.bin next to undev, or set in Settings).")
         info["notes"] = notes
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
@@ -720,13 +724,15 @@ class DiscMap:
     offsets, which start at disc offset `part` and, on a disc with hashing on, skip the
     0x400 bytes of hashes at the start of every 0x8000-byte cluster."""
 
-    def __init__(self, outer, inner=(), part=None, hashed=False, size=0, note=None):
+    def __init__(self, outer, inner=(), part=None, hashed=False, size=0, note=None, key_file=None, files=None):
+        self.key_file = key_file        # the key file that decrypted the partition, if it was encrypted
         self.outer = sorted(outer)
         self.inner = sorted(inner)
         self.part, self.hashed, self.size, self.note = part, hashed, size, note
         self._os = [r[0] for r in self.outer]
         self._is = [r[0] for r in self.inner]
-        self.files = sum(1 for r in self.inner if r[3] == "file") + sum(1 for r in self.outer if r[3] == "file")
+        self.files = files if files is not None else (sum(1 for r in self.inner if r[3] == "file") +
+                                                       sum(1 for r in self.outer if r[3] == "file"))
 
     @staticmethod
     def _find(starts, regions, off):
@@ -815,8 +821,14 @@ def _dol_size(b):
     return max([0x100] + [o + s for o, s in zip(offs, sizes) if o and s])
 
 
-def disc_map(img):
-    """A DiscMap for an open disc image (undev.open_image)."""
+ENCRYPTED_HELP = ("the game partition is encrypted: for file names, put the key file for it where undev "
+                  "looks for keys (keys.bin from a BootMii backup of your NDEV's NAND for a dev disc, or "
+                  "set it in Settings)")
+
+
+def disc_map(img, key_files=()):
+    """A DiscMap for an open disc image (undev.open_image). key_files: candidate key files
+    (undevlib.retail.key_files) for a disc whose game partition is encrypted."""
     h = img.read(0, 0x80)[0]
     size = img.size
     wii = struct.unpack(">I", h[0x18:0x1C])[0] == WII_MAGIC
@@ -851,12 +863,25 @@ def disc_map(img):
             outer.append((0x50000, ph_start, "system area", "system"))
         outer.append((ph_start, part, "partition header (ticket, TMD, hashes)", "system"))
         linear = type(img).__name__ in ("RpfImage", "DlfImage")
-        if h[0x61] == 0 and not linear:
-            return DiscMap(outer, (), part, False, size, "game partition is encrypted: files can't be shown")
         hashed = h[0x60] == 0 and not linear
         shift = 2
+        key_file = None
+        if h[0x61] == 0 and not linear:
+            from . import retail, aes
+            if pofs is None or not key_files:
+                return DiscMap(outer, (), part, False, size, ENCRYPTED_HELP)
+            try:
+                tk, key_file = retail.unlock_partition(lambda o, n: img.read(o, n)[0], pofs, part, key_files)
+            except aes.AesUnavailable as e:
+                return DiscMap(outer, (), part, False, size, "the game partition is encrypted and %s" % e)
+            if tk is None:
+                return DiscMap(outer, (), part, False, size,
+                               "the game partition is encrypted and none of the key files (%s) decrypts it"
+                               % ", ".join(os.path.basename(p) for p in key_files))
+            hashed = True
+            read = retail.partition_reader(lambda o, n: img.read(o, n)[0], part, tk)
 
-        def read(o, n):
+        def read_plain(o, n):
             if not hashed:
                 return img.read(part + o, n)[0]
             out = bytearray()
@@ -866,6 +891,8 @@ def disc_map(img):
                 out += img.read(part + c * 0x8000 + 0x400 + w, k)[0]
                 o, n = o + k, n - k
             return bytes(out)
+        if key_file is None:
+            read = read_plain
     else:
         return DiscMap([], (), None, False, size, "not a Wii or GameCube disc")
     regs = inner if wii else outer
@@ -884,7 +911,8 @@ def disc_map(img):
             if not is_dir and n:
                 regs.append((off, off + n, "/".join(parts), "file"))
     except Exception as e:
-        return DiscMap(outer, inner, part if wii else None, wii and hashed, size, "can't read the file system: %s" % e)
+        return DiscMap(outer, inner, part if wii else None, wii and hashed, size,
+                       "can't read the file system: %s" % e, key_file=key_file if wii else None)
     # overlapping entries (a file inside main.dol's range, say): keep the first by start
     def tidy(rs):
         rs.sort()
@@ -899,7 +927,8 @@ def disc_map(img):
                     continue
             out.append(r)
         return out
-    return DiscMap(tidy(outer), tidy(inner), part if wii else None, wii and hashed, size)
+    return DiscMap(tidy(outer), tidy(inner), part if wii else None, wii and hashed, size,
+                   key_file=key_file if wii else None, files=sum(1 for e in ents if not e[1]))
 
 
 class MapAxis:

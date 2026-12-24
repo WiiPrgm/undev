@@ -27,7 +27,7 @@ sidebar does the same later.
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
 | NDEV software | What undev reads from the NDEV folder: package and change log, driver versions, firmware, the NDEV tools' versions and default settings (read from inside the installer), the Revolution SDK, and an installed copy's settings on Windows |
-| Settings | Folders, DI FPGA bitstream, boot on start, reset after loading |
+| Settings | Folders, key files (Wii and dev common key, read from your own files), DI FPGA bitstream, boot on start, reset after loading |
 | Log | Everything undev did |
 
 The sidebar also has a **proposed** page (network hub). It's a mockup with sample data, so you can approve or reject
@@ -258,6 +258,16 @@ Files tab adds it up per file (sortable), the map shows where on the disc the re
 (long empty stretches are left out, so a dev disc's system area and its files both show;
 hover for the file at a spot), and Export CSV… saves the whole list. It starts afresh each
 time a disc is served; Freeze view stops the display without losing reads.
+
+File names work on .rpf, .dlf, GameCube discs and on .rvm and .iso dev discs, hashed or
+not. A dev disc whose game partition is encrypted (makedevpart can make one, and an .rvm
+built from it stays encrypted) serves as it is, since the console decrypts it, but its file
+names need the dev common key. undev reads it from your own files, never from the repo:
+keys.bin from a BootMii backup of your NDEV's NAND, saved as `ndev-keys.bin` (or
+`dev-keys.bin`, or a 16-byte `dev-common-key.bin`) next to the disc, in the games folder or
+in undev's folder, or chosen under Settings → Dev common key. It only decrypts the few
+blocks that hold the file table, when a disc is opened. A key is only used if it actually
+decrypts the disc, so a Wii's keys.bin and an NDEV's can sit side by side.
 
 ## Debug output (experimental)
 

@@ -9,7 +9,10 @@ with a .dlf.
 
 The common key is Nintendo's and undev doesn't include it. It's read from your own
 files: keys.bin from a BootMii NAND backup, otp.bin, or a 16-byte common-key.bin (the
-name Wiimms ISO Tools uses). A key is only used if it actually decrypts the disc.
+name Wiimms ISO Tools uses). A key is only used if it actually decrypts the disc. The same
+goes for the dev common key that encrypted dev discs (an .rvm, say) use: an NDEV's own
+keys.bin (from a BootMii backup of its NAND) holds it, and undev uses it only to show those
+discs' file names (partition_reader below).
 
 Partition data comes in 0x8000-byte clusters: 0x400 bytes of hashes, then 0x7C00 bytes
 of data, AES-128-CBC encrypted with the title key and the IV at cluster offset 0x3D0.
@@ -27,7 +30,10 @@ RETAIL_CA, DEV_CA = b"Root-CA00000001", b"Root-CA00000002"
 KEY_NAMES = {"keys.bin": 0x114,            # BootMii NAND backup: the OTP starts at 0x100
              "otp.bin": 0x14,
              "common-key.bin": 0, "common_key.bin": 0, "ckey.bin": 0,
-             "korean-key.bin": 0, "korean_key.bin": 0, "kkey.bin": 0}
+             "korean-key.bin": 0, "korean_key.bin": 0, "kkey.bin": 0,
+             # an NDEV's keys (the dev common key), under a name that can sit beside a Wii's
+             "ndev-keys.bin": 0x114, "dev-keys.bin": 0x114, "ndev-otp.bin": 0x14,
+             "dev-common-key.bin": 0, "dev_common_key.bin": 0}
 NO_KEY_HELP = ("undev reads the Wii common key from your own files and doesn't include it. Put keys.bin "
                "from a BootMii NAND backup (or a 16-byte common-key.bin) in undev's folder or the games "
                "folder, or point Settings (or --key) at it. Or extract the disc with Dolphin (right-click "
@@ -140,10 +146,10 @@ def open_disc(path):
 
 # =========================================================================== keys
 def key_files(dirs, extra=None):
-    """Candidate key files: `extra` first, then the known names in each folder (and a keys/
-    subfolder)."""
+    """Candidate key files: `extra` (a path or a list of them) first, then the known names
+    in each folder (and a keys/ subfolder)."""
     out, seen = [], set()
-    cands = [extra] if extra else []
+    cands = [p for p in ([extra] if isinstance(extra, str) else list(extra or ())) if p]
     for d in dirs:
         for sub in (d, os.path.join(d, "keys")):
             try:
@@ -177,6 +183,45 @@ def keys_in(path):
         return []
     k = data[off:off + 16]
     return [k] if any(k) else []
+
+
+def unlock_partition(read, pofs, data_start, files):
+    """(title key, key file) for an encrypted game partition whose ticket is at disc offset
+    pofs and data at data_start (read(off, n) reads the disc): the first candidate key
+    (retail, Korean or dev common key) that decrypts its boot.bin. (None, None) if none does."""
+    tik = read(pofs, 0x2A4)
+    enc, tid = tik[0x1BF:0x1CF], tik[0x1DC:0x1E4]
+    raw = read(data_start, CLUSTER)
+    for path in files:
+        for k in keys_in(path):
+            tk = aes.cbc_decrypt(k, tid + bytes(8), enc)
+            boot = aes.cbc_decrypt(tk, raw[0x3D0:0x3E0], raw[HASHES:HASHES + 0x20])
+            if struct.unpack(">I", boot[0x18:0x1C])[0] == WII_MAGIC:
+                return tk, path
+    return None, None
+
+
+def partition_reader(read, data_start, title_key):
+    """read_part(off, n) for an encrypted partition: decrypted data at its own offsets."""
+    cache = {}
+
+    def cluster(c):
+        if c not in cache:
+            if len(cache) > 64:
+                cache.clear()
+            raw = read(data_start + c * CLUSTER, CLUSTER)
+            cache[c] = aes.cbc_decrypt(title_key, raw[0x3D0:0x3E0], raw[HASHES:CLUSTER])
+        return cache[c]
+
+    def read_part(off, n):
+        out = bytearray()
+        while n > 0:
+            c, w = divmod(off, DATA)
+            k = min(n, DATA - w)
+            out += cluster(c)[w:w + k]
+            off, n = off + k, n - k
+        return bytes(out)
+    return read_part
 
 
 # =========================================================================== disc

@@ -195,7 +195,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.9"
+UNDEV_VERSION = "2026-12-23.10"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1418,6 +1418,7 @@ class DiscImage:
     """Raw disc image.  header=0x8000 mimics DlfFile.dll's handling of .gcm/.rvm."""
 
     def __init__(self, path, header=0, disc_size=None):
+        self.path = path
         self.f = open(path, "rb")
         self.header = header
         self.f.seek(0, 2)

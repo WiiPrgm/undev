@@ -143,14 +143,15 @@ class DrivePage(Page):
             return
         self.where.setText(p)
         self.set_info([("Reading…", "")])
-        background(self.win, lambda job: self._inspect(p), on_done=self._inspected, log=False,
+        keys = self.win.key_files(p)
+        background(self.win, lambda job: self._inspect(p, keys), on_done=self._inspected, log=False,
                    on_fail=lambda e: self._inspected({"path": p, "error": e.split("\n")[0]}))
 
-    def _inspect(self, p):
+    def _inspect(self, p, keys=()):
         from undevlib.discbuild import image_info, disc_map
         info = image_info(p)
         try:
-            info["_filemap"] = disc_map(undev.open_image(p))
+            info["_filemap"] = disc_map(undev.open_image(p), keys)
         except Exception:
             info["_filemap"] = None
         return info
@@ -166,6 +167,9 @@ class DrivePage(Page):
                     ("Size", "%s (emulated disc %#x)" % (human(info.get("bytes")), info.get("size", 0)))]
             if info.get("files") is not None:
                 rows.append(("Files", info["files"]))
+            elif self.filemap and self.filemap.key_file:
+                rows.append(("Files", "%d (decrypted with %s)" % (self.filemap.files,
+                                                                 os.path.basename(self.filemap.key_file))))
             if info.get("wii"):
                 rows.append(("Hashing / encryption", "%s / %s" % ("on" if info.get("hashing") else "off",
                                                                  "on" if info.get("encryption") else "off")))

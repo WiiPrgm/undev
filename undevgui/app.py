@@ -204,6 +204,12 @@ class MainWindow(QMainWindow):
         """Where to look for the Wii common key (see undevlib.retail.key_files)."""
         return list(dict.fromkeys(undev.retail_key_dirs(path, self.games_folder()) + self.search_dirs()))
 
+    def key_files(self, path=None):
+        """Candidate key files (retail and dev common keys) for a disc at `path`."""
+        from undevlib import retail
+        return retail.key_files(self.retail_key_dirs(path),
+                                [self.setting("dev/key_file", ""), self.setting("retail/key_file", "")])
+
     def convert_retail(self, path):
         """The retail disc prompt: rebuild `path` as a dev disc."""
         if getattr(self, "busy_job", False):

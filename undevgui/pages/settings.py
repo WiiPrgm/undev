@@ -37,6 +37,14 @@ class SettingsPage(Page):
         f.addRow("Wii common key", self.key)
         f.addRow("", muted("Only needed to convert retail discs, and never included with undev: keys.bin from a "
                            "BootMii NAND backup, otp.bin, or a 16-byte common-key.bin."))
+        self.devkey = PathRow("Automatic: ndev-keys.bin, dev-common-key.bin (or keys.bin) in the same places",
+                              mode="open", filt="Key files (*keys.bin *otp.bin *key*.bin);;All files (*)",
+                              on_change=lambda v: self._set("dev/key_file", v))
+        self.devkey.set(win.setting("dev/key_file", ""))
+        f.addRow("Dev common key", self.devkey)
+        f.addRow("", muted("Only needed to see the file names of dev discs whose game partition is encrypted (an "
+                           ".rvm, say) in the Disc access monitor; serving doesn't need it. keys.bin from a BootMii "
+                           "backup of your NDEV's NAND holds it. Never included with undev."))
         c.lay.addLayout(f)
         self.lay.addWidget(c)
 
