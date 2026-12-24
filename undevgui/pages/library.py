@@ -10,7 +10,8 @@ from undevlib import library
 
 COLS = ["Title", "Game ID", "Type", "Signed", "Size", "Served", "File"]
 TITLE, FILE = 0, 6
-SHORT = {".rpf": ".rpf", ".dlf": ".dlf", ".rvm": ".rvm", ".iso": ".iso", ".wbfs": ".wbfs", "folder": "folder"}
+SHORT = {".rpf": ".rpf", ".dlf": ".dlf", ".rvm": ".rvm", ".iso": ".iso", ".gcm": ".gcm", ".wbfs": ".wbfs",
+         "folder": "folder"}
 TONES = {"bad": DANGER, "warn": WARN, "muted": MUTED}
 
 
@@ -112,9 +113,12 @@ class LibraryPage(Page):
             signed += " · IOS %s" % info["ios"]
         if g["kind"] == "folder":
             signed = "not built"
+        elif info.get("gamecube"):
+            signed = "GameCube"
         size = info.get("bytes") if g["kind"] in (".dlf", "folder") else g["bytes"]
         tone = "warn" if info.get("retail") else ("muted" if g["kind"] == "folder" else None)
-        title = info.get("title") or ("(not a Wii disc)" if not info.get("wii") and g["kind"] != "folder" else "")
+        title = info.get("title") or ("(not a Wii disc)" if not (info.get("wii") or info.get("gamecube"))
+                                      and g["kind"] != "folder" else "")
         return [title, info.get("game_id") or "", SHORT[g["kind"]], signed, human(size),
                 library.ago(served), short_name(g)], tone
 
@@ -172,7 +176,7 @@ class LibraryPage(Page):
         if self.state.library_note:
             set_banner(self.banner, self.state.library_note, warn=True)
         elif not n and not scanning:
-            set_banner(self.banner, "No games found in %s or its subfolders. Put .rpf, .rvm, .iso or .wbfs discs or "
+            set_banner(self.banner, "No games found in %s or its subfolders. Put .rpf, .rvm, .iso, .gcm or .wbfs discs or "
                                     "unpacked game folders there, or click Change folder…" % folder)
         else:
             set_banner(self.banner, "")
@@ -214,6 +218,10 @@ class LibraryPage(Page):
         if info.get("wii"):
             rows.append(("Hashing / encryption", "%s / %s" % ("on" if info.get("hashing") else "off",
                                                              "on" if info.get("encryption") else "off")))
+        elif info.get("gamecube"):
+            rows.append(("Format", "GameCube disc"))
+            rows.append(("Audio streaming", "yes, buffer size %d" % info["stream_buffer"]
+                         if info.get("audio_streaming") else "no"))
         served = self.win.last_served().get(os.path.normcase(os.path.abspath(g["path"])))
         rows.append(("Last served", library.ago(served)))
         if info.get("error"):

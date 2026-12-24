@@ -21,7 +21,7 @@ sidebar does the same later.
 | Page | What it does |
 | --- | --- |
 | NDEV | The three USB chips, both FPGAs, serial number, hardware revision; Boot, Reload FPGAs, Reset console |
-| Game library | Every .rpf, .rvm, .dlf and Wii .iso/.wbfs in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
+| Game library | Every .rpf, .rvm, .dlf, Wii .iso/.wbfs and GameCube .iso/.gcm in the games folder and its subfolders, with title, game ID, signing and IOS, when it was last served, and a filter; serve, unpack, build or show a game. Extracted games without a .dlf yet are listed so they can be built, and retail discs offer to convert (see Retail discs) |
 | Disc drive | Serve a disc from the library (or any file with Browse…, including .iso/.gcm/.wbfs); live reads, read speed and the file being read; drive controls: eject/load, change disc, disc errors, pause, real drive speed (see below) |
 | Debug output | The console's OSReport text, through EXI TO USB or a serial port (experimental, see below) |
 | Make DLF / RPF | Build a disc from a game folder, unpack an .rpf into an editable folder, pack a .dlf into an .rpf |
@@ -130,6 +130,30 @@ Nintendo's own `.rpf` files with it gives **byte-identical** output.
   hold the system area's size rounded to 32 KiB and where it would sit at the end of
   the user area.
 - **`.rvm`/`.gcm`**: master images; served after their 0x8000-byte header, like ODEM.
+  undev checks where the disc header actually is, so a raw `.gcm` (what Dolphin and
+  most dumpers write) is served from its first byte instead.
+
+### GameCube discs
+
+The NDEV plays GameCube discs: its System Menu reads the disc ID, sees the GameCube
+magic, sets up streaming audio if the disc asks for it, and boots the BC title, which
+starts MIOS from the console's NAND (the official `NdevMakeDlf` has a `Mode=GC` for
+this too). undev serves GameCube `.iso` and `.gcm` images as they are, lists them in the
+library, and shows whether a disc uses audio streaming.
+
+### Streaming audio
+
+GameCube games (and a few Wii games) can stream music straight off the disc. undev
+does what ODEM does: on the console's AudioStream command it reads the stream 32 KiB at
+a time, decodes the disc's ADPCM to 16-bit stereo PCM and writes it to the DI bridge's
+audio FIFO, keeping the buffer topped up to the size the console set (AudioBufferConfig)
+and moving on to the next stream when one ends, or stopping if the console said "stop at
+the end". RequestAudioStatus reports what ODEM reports (playing, current address, the
+next stream's start and length, and 0x311 / 0x563 after a stream stops on a disc error or
+the end of the disc). Eject, disc errors and pause apply to streams as they do to reads.
+ODEM's quirks are kept, with one exception: undev doesn't let the buffer grow without end
+if the console's FIFO reports more data than the buffer size (ODEM's unsigned arithmetic
+would). The Disc drive page shows "streaming audio" while a stream plays.
 
 ### Signing
 
@@ -226,7 +250,9 @@ board's wiring, which hasn't been checked yet. To find out on hardware:
 ## Tests
 
 `python3 test_undev_mock.py` runs the drive emulator against a simulated DI bridge,
-including eject/load, disc changes, disc errors, pause and real drive speed.
+including eject/load, disc changes, disc errors, pause, real drive speed and streaming
+audio (the decoder against an independent reference and a test tone, and the whole
+AudioStream / RequestAudioStatus / AudioBufferConfig flow), plus GameCube images.
 `python3 test_discbuild.py` builds, packs, unpacks and reads discs made from synthetic
 data. `python3 test_retail.py` turns that game into a fake retail disc (made-up key,
 encrypted partition, as an .iso and a split .wbfs) and checks that converting it gives the

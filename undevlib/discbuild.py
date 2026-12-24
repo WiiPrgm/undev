@@ -538,10 +538,11 @@ class DlfImage:
 
 
 # =========================================================================== rpf <-> folder
-def read_fst(read_part):
-    """[(parts, is_dir, offset, size)] from a partition reader read_part(off, n)."""
+def read_fst(read_part, shift=2):
+    """[(parts, is_dir, offset, size)] from a partition reader read_part(off, n). Wii
+    offsets are stored >> 2; pass shift=0 for a GameCube disc, which stores bytes."""
     boot = read_part(0, 0x440)
-    dol, fst, fsz = (x << 2 for x in struct.unpack(">III", boot[0x420:0x42C]))
+    dol, fst, fsz = (x << shift for x in struct.unpack(">III", boot[0x420:0x42C]))
     fstb = read_part(fst, fsz)
     n = struct.unpack(">I", fstb[8:12])[0]
     strt = 12 * n
@@ -556,7 +557,7 @@ def read_fst(read_part):
             out.append((parts, True, 0, 0))
             stack.append((b, parts))
         else:
-            out.append((parts, False, a << 2, b))
+            out.append((parts, False, a << shift, b))
     return out, boot, dol, fst, fsz
 
 
@@ -662,10 +663,27 @@ def image_info(path):
     info["game_id"] = h[0:6].decode("latin-1", "replace").strip("\0")
     info["title"] = _dec(h[0x20:0x60].split(b"\0")[0])
     info["wii"] = struct.unpack(">I", h[0x18:0x1C])[0] == WII_MAGIC
-    info["gamecube"] = struct.unpack(">I", h[0x1C:0x20])[0] == 0xC2339F3D
-    info["hashing"] = h[0x60] == 0
-    info["encryption"] = h[0x61] == 0
+    info["gamecube"] = not info["wii"] and struct.unpack(">I", h[0x1C:0x20])[0] == 0xC2339F3D
+    info["hashing"] = h[0x60] == 0 and not info["gamecube"]
+    info["encryption"] = h[0x61] == 0 and not info["gamecube"]
     info["size"] = img.size
+    info["fs_base"], info["fs_shift"] = getattr(img, "part_data", None) or RCF_SIZE, 2
+    if info["gamecube"]:
+        header = getattr(img, "header", 0)
+        info["type"] = "GameCube %s (%s)" % ("master" if header else "disc", ext)
+        info["fs_base"], info["fs_shift"] = 0, 0
+        info["audio_streaming"] = bool(h[8])
+        info["stream_buffer"] = (h[9] & 0x0F) or 10
+        notes = ["GameCube disc: the NDEV's System Menu boots it in GameCube mode "
+                 "(the BC title, then MIOS from the console's NAND)."]
+        if h[8]:
+            notes.append("Uses DVD audio streaming (buffer size %d); undev streams it to the "
+                         "console the way Nintendo's ODEM does." % info["stream_buffer"])
+        if header:
+            notes.append("Master image: served after its %#x-byte header." % header)
+        elif ext == ".gcm":
+            notes.append("Raw image (no master header): served from its first byte.")
+        info["notes"] = notes
     if info["wii"]:
         from .ndevinfo import system_area_info
         sa = system_area_info(img.read(SYS_BASE, SYS_SIZE)[0])
@@ -684,8 +702,8 @@ def image_info(path):
         info["notes"] = notes
     if not info["encryption"] or type(img).__name__ in ("RpfImage", "DlfImage"):
         try:
-            pd = getattr(img, "part_data", None) or RCF_SIZE
-            ents = read_fst(lambda o, n: img.read(pd + o, n)[0])[0]
+            pd, sh = info["fs_base"], info["fs_shift"]
+            ents = read_fst(lambda o, n: img.read(pd + o, n)[0], sh)[0]
             info["files"] = sum(1 for e in ents if not e[1])
         except Exception:
             pass

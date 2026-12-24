@@ -39,7 +39,9 @@ folder, --games / UNDEV_GAMES, then undev's folder.
 """
 
 import argparse
+import array
 import bisect
+import collections
 import hashlib
 import os
 import struct
@@ -192,7 +194,7 @@ def _release(dev):
         pass
 
 
-UNDEV_VERSION = "2026-12-23.6"
+UNDEV_VERSION = "2026-12-23.7"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GAME_EXTS = (".rpf", ".dlf", ".rvm", ".gcm", ".iso", ".wbfs")
 
@@ -1430,7 +1432,17 @@ class DiscImage:
         return out, ok
 
     def describe(self):
-        return ["raw image, %d bytes of data, header skip %#x" % (self.data_size, self.header)]
+        lines = ["raw image, %d bytes of data, header skip %#x" % (self.data_size, self.header)]
+        h = self.read(0, 0x40)[0]
+        kind = _disc_magic(h)
+        if kind:
+            lines.append("  %s disc, game id %s  title %r" % (
+                "Wii" if kind == "wii" else "GameCube", h[0:6].decode("latin-1", "replace"),
+                h[0x20:0x40].split(b"\0")[0].decode("latin-1", "replace")))
+        if kind == "gc":
+            lines.append("  audio streaming %s" % ("on, buffer size %d" % ((h[9] & 0x0F) or 10)
+                                                   if h[8] else "off"))
+        return lines
 
 
 class RpfError(Exception):
@@ -1636,8 +1648,142 @@ def open_image(path, header=None, disc_size=None):
         from undevlib.retail import WbfsImage
         return WbfsImage(path)
     if header is None:
-        header = 0x8000 if ext in (".rvm", ".gcm") else 0
+        header = master_header(path, ext)
     return DiscImage(path, header=header, disc_size=disc_size)
+
+
+def _disc_magic(h):
+    """'wii', 'gc' or None for the first 0x20 bytes of a disc header."""
+    if len(h) >= 0x20:
+        if h[0x18:0x1C] == b"\x5d\x1c\x9e\xa3":
+            return "wii"
+        if h[0x1C:0x20] == b"\xc2\x33\x9f\x3d":
+            return "gc"
+    return None
+
+
+def master_header(path, ext=None):
+    """Bytes to skip before the disc starts: 0x8000 for a master image (.rvm, and the .gcm
+    files GameCube mastering tools write), 0 for a raw dump. Decided by where the disc magic
+    is, so a raw .gcm (what Dolphin and most dumpers call a plain image) works too."""
+    ext = (ext or os.path.splitext(path)[1]).lower()
+    with open(path, "rb") as f:
+        at0 = f.read(0x20)
+        f.seek(0x8000)
+        at8k = f.read(0x20)
+    order = (0x8000, 0) if ext in (".rvm", ".gcm") else (0, 0x8000)
+    for off in order:
+        if _disc_magic(at8k if off else at0):
+            return off
+    return order[0]
+
+
+# --------------------------------------------------------------------------
+# DVD streaming audio (what ODEM.exe does with the DI bridge's audio FIFO)
+# --------------------------------------------------------------------------
+STREAM_BLOCK = 0x8000       # disc bytes ODEM fetches at a time
+STREAM_VALUES = 0xE000      # 16-bit PCM values a block decodes to (56 per 32-byte frame, L/R)
+STREAM_UNIT = 0x1C000       # ODEM's buffer unit: one block of PCM, in bytes
+DTK_COEFS = ((0, 0), (60, 0), (115, -52), (98, -55))
+
+
+def dtk_decode(hist, data, nvals=STREAM_VALUES):
+    """Decode streamed disc audio (Nintendo's DTK ADPCM) the way ODEM.exe does.
+
+    Each 32-byte frame is a left and a right header byte (each repeated once), then 28
+    bytes holding one 4-bit sample per channel (low nibble left). A frame gives 56 values,
+    interleaved L, R. ODEM's quirks are kept: a frame whose header copies differ ends the
+    block (the rest is silence), and the filter history in `hist` ([L1, L2, R1, R2]) carries
+    on from block to block. Returns nvals little-endian int16 values, zero-padded."""
+    out = array.array("h", bytes(2 * nvals))
+    lh1, lh2, rh1, rh2 = hist
+    n, p, o = len(data), 0, 0
+    while p < n and o + 56 <= nvals:
+        size = min(32, n - p)
+        if size < 4:
+            break
+        hl, hr = data[p], data[p + 1]
+        if hl != data[p + 2] or hr != data[p + 3]:
+            break
+        lc1, lc2 = DTK_COEFS[(hl >> 4) & 3]
+        rc1, rc2 = DTK_COEFS[(hr >> 4) & 3]
+        ls, rs = (hl & 15) + 16, (hr & 15) + 16
+        # each nibble's contribution, ((nibble << 28) >> shift) << 6, for this frame
+        lt = [((((v << 28) ^ 0x80000000) - 0x80000000) >> ls) << 6 for v in range(16)]
+        rt = [((((v << 28) ^ 0x80000000) - 0x80000000) >> rs) << 6 for v in range(16)]
+        q = o
+        for b in data[p + 4:p + size]:
+            x = (lh1 * lc1 + lh2 * lc2 + 32) >> 6
+            if x < -0x200000:
+                x = -0x200000
+            elif x > 0x1FFFFF:
+                x = 0x1FFFFF
+            lh2 = lh1
+            lh1 = lt[b & 15] + x
+            v = lh1 >> 6
+            out[q] = -32768 if v < -32768 else 32767 if v > 32767 else v
+            x = (rh1 * rc1 + rh2 * rc2 + 32) >> 6
+            if x < -0x200000:
+                x = -0x200000
+            elif x > 0x1FFFFF:
+                x = 0x1FFFFF
+            rh2 = rh1
+            rh1 = rt[b >> 4] + x
+            v = rh1 >> 6
+            out[q + 1] = -32768 if v < -32768 else 32767 if v > 32767 else v
+            q += 2
+        p += size
+        o += 56
+    hist[:] = [lh1, lh2, rh1, rh2]
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+class AIWriter:
+    """ODEM's audio-FIFO writer: decoded blocks go straight to the DI bridge's audio FIFO
+    (EP 0x08) while it reports room (AI FIFO control bit 0x80), else they wait in a queue
+    that's drained one block at a time, 0.5 s apart (10 ms checks while it's full).
+    ODEM runs this on its own thread; undev calls tick() from the drive loop instead."""
+    WRITE_GAP, CHECK_GAP = 0.5, 0.01
+
+    def __init__(self, di):
+        self.di = di
+        self.queue = collections.deque()
+        self.next = 0.0
+        self.written = 0                    # PCM bytes sent to the console
+
+    def room(self):
+        return self.di.reg_read1(AI_FIFO_CTL) & 0x80
+
+    def _write(self, pcm):
+        self.di.write_ai_fifo(pcm)
+        self.written += len(pcm)
+
+    def enqueue(self, pcm):
+        if not self.queue and self.room():
+            self._write(pcm)
+        else:
+            self.queue.append(pcm)
+
+    def flush(self):
+        self.queue.clear()
+
+    def queued(self):
+        """ODEM's buffer level: the FIFO's byte count plus the queued blocks' value counts
+        (ODEM adds the two units as they are, and its pacing is tuned to that)."""
+        return self.di.reg_read1(AI_FIFO_COUNT) * 8 + sum(len(p) // 2 for p in self.queue)
+
+    def tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        if now < self.next:
+            return False
+        if self.queue and self.room():
+            self._write(self.queue.popleft())
+            self.next = now + self.WRITE_GAP
+            return True
+        self.next = now + self.CHECK_GAP
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -1679,6 +1825,19 @@ class DriveEmulator:
         self.pending = None                 # [offset, remaining, subcmd] for 0xA8
         self.id_just_read = False           # gates 0xE4 AudioBufferConfig
         self.audio_cfg = False
+        # DVD streaming audio (ODEM's 0x228-0x254 fields)
+        self.audio_hi = 1                   # 0xE4 trigger level, in blocks
+        self.audio_lo = 0                   # 0xE4 buffer size, in blocks (0 = not set)
+        self.playing = False
+        self.stream_next = 0                # 0xE1: where the next stream starts, and its length
+        self.stream_next_len = 0
+        self.stream_pos = 0                 # the stream being played
+        self.stream_left = 0
+        self.stream_err = 0                 # 0x311 or 0x563 after a stream stops on an error
+        self.stream_done = 0                # set when the audio buffer ran dry
+        self.stream_blocks = 0              # blocks decoded (for the GUI)
+        self.dtk = [0, 0, 0, 0]
+        self.ai = AIWriter(di)
         self.running = True
 
     def log(self, *a):
@@ -1694,6 +1853,7 @@ class DriveEmulator:
         d.di_fifo_enable(True)
         d.ai_fifo_enable(False)
         d.ai_fifo_clear()
+        self.ai.flush()
         if self.cover_phase == 1:
             d.control_ex(0, 0x08)       # cover open
         else:
@@ -1714,10 +1874,14 @@ class DriveEmulator:
         self.last_error = 0
         self.id_just_read = False
         self.audio_cfg = False
+        self.audio_lo = 0
+        self.playing = False
+        self.stream_err = self.stream_done = 0
         d = self.di
         d.di_fifo_clear()
         d.di_fifo_enable(True)
         d.ai_fifo_clear()
+        self.ai.flush()
         d.ai_fifo_enable(True)
         d.control_ex(0x06, 0x80)
 
@@ -1874,6 +2038,8 @@ class DriveEmulator:
             d.ack_status(0x40)
             self.on_di_reset()
         elif self.pending is not None:
+            if self.playing:
+                self.stream_refill()
             if self.paused:
                 busy = False                # ODEM's Pause: hold the data until it's released
             elif fifo & 0x40:
@@ -1882,7 +2048,9 @@ class DriveEmulator:
             d.ack_status(0x80)
             self.dispatch(cmd)
         else:
-            busy = False
+            busy = self.playing and self.stream_refill()
+        if self.ai.queue:
+            busy |= self.ai.tick()
         if self.err is not None:
             if self.err:
                 self.report_error(self.err)
@@ -2070,8 +2238,10 @@ class DriveEmulator:
             self.reply(struct.pack(">I", (self.base >> 2) & 0xFFFFFFFF))
             return
         self.base = (self.be32(c[4:8]) & 0xFFFF8000) << 2
+        self.playing = False                # ODEM stops the stream and empties the audio FIFO
         self.di.ai_fifo_enable(False)
         self.di.ai_fifo_clear()
+        self.ai.flush()
         self.reply(b"\x00" * 4)
 
     def c_audio_buffer_config(self, c):
@@ -2088,37 +2258,139 @@ class DriveEmulator:
             self.reply(b"\x00" * 4)
             return
         self.audio_cfg = True
+        self.audio_hi = hi or 1
         lo = c[3] & 0x0F or 10
-        self.reply(b"\x00\x00\x00\x01" if not 4 <= lo <= 10 else b"\x00" * 4)
+        if 4 <= lo <= 10:
+            self.audio_lo = lo
+            self.reply(b"\x00" * 4)
+        else:
+            self.reply(b"\x00\x00\x00\x01")
+
+    def _audio_check(self, c):
+        """The checks 0xE1 and 0xE2 share. Returns False (with self.err set) if one fails."""
+        if (c[1] & 0xFC) or c[2] or c[3]:
+            self.err = E_INVALID_FIELD
+        elif self.error_mode == "fatal":
+            self.err = E_MOTOR_STOPPED
+        elif self.state != ST_READY:
+            self.err = self.state_error()
+        elif not self.audio_cfg:
+            self.err = E_AUDIO_BUFFER_NOT_SET
+        else:
+            return True
+        return False
 
     def c_audio_status(self, c):
-        if (c[1] & 0xFC) or c[2] or c[3]:
-            self.err = E_INVALID_FIELD
-            return
-        if self.state != ST_READY:
-            self.err = self.state_error()
-            return
-        if not self.audio_cfg:
-            self.err = E_AUDIO_BUFFER_NOT_SET
+        if not self._audio_check(c):
             return
         self.err = 0
-        self.reply(b"\x00" * 4)            # streaming audio is not emulated here
+        sub = c[1] & 3
+        if sub == 0:                        # stream error, buffer ran dry, playing
+            se = self.stream_err
+            self.reply(bytes([(se >> 8) & 0xFF, se & 0xFF, self.stream_done, int(self.playing)]))
+        elif sub == 1:                      # current address
+            self.reply(struct.pack(">I", ((self.stream_pos - self.base) >> 2) & 0xFFFFFFFF))
+        elif sub == 2:                      # start address of the next stream
+            self.reply(struct.pack(">I", ((self.stream_next - self.base) >> 2) & 0xFFFFFFFF))
+        else:                               # length of the next stream
+            self.reply(struct.pack(">I", self.stream_next_len))
 
     def c_audio_stream(self, c):
-        if (c[1] & 0xFC) or c[2] or c[3]:
-            self.err = E_INVALID_FIELD
+        # ODEM takes the address and length before it checks anything
+        self.stream_next = ((self.be32(c[4:8]) & 0xFFFFE000) << 2) + self.base
+        self.stream_next_len = self.be32(c[8:12]) & 0xFFFFF800
+        self.stream_err = 0
+        if not self._audio_check(c):
             return
-        if self.state != ST_READY:
-            self.err = self.state_error()
-            return
-        if not self.audio_cfg:
-            self.err = E_AUDIO_BUFFER_NOT_SET
-            return
-        if c[1] & 3 in (2, 3):
+        sub = c[1] & 3
+        d = self.di
+        if sub == 0:
+            if self.playing and not self.stream_next_len:
+                self.reply(b"\x00" * 4)    # "stop at the end": nothing queued after this one
+                return
+            if self.stream_next >= self.img.size:
+                self.err = E_LBA_OUT_OF_RANGE
+                return
+            self.err = 0
+            self.stream_done = 0
+            if not self.playing:            # start now; otherwise it plays after the current one
+                d.ai_fifo_enable(False)
+                d.ai_fifo_clear()
+                self.ai.flush()
+                self.stream_pos, self.stream_left = self.stream_next, self.stream_next_len
+                self.playing = True
+                self.log("  audio stream at %#x, %#x bytes" % (self.stream_pos, self.stream_left))
+                for _ in range(3):          # prime the buffer with three blocks
+                    e = self.stream_fetch()
+                    if e:
+                        self.err = e
+                        return
+                d.ai_fifo_enable(True)
+            self.reply(b"\x00" * 4)
+        elif sub == 1:                      # stop
+            self.err = 0
+            self.playing = False
+            d.ai_fifo_enable(False)
+            d.ai_fifo_clear()
+            self.ai.flush()
+            self.reply(b"\x00" * 4)
+        else:
             self.err = E_INVALID_AUDIO_CMD
-            return
-        self.err = 0
-        self.reply(b"\x00" * 4)
+
+    def stream_fetch(self):
+        """Decode the next 32 KiB of the stream into the audio queue (ODEM's fetch).
+        Returns 0 or the error that stops the stream."""
+        pos = self.stream_pos
+        if pos >= self.img.size:
+            return E_END_OF_USER_AREA
+        if self.error_mode == "fatal":
+            return E_MOTOR_STOPPED
+        if self.state == ST_COVER_OPEN:
+            return E_MEDIUM_REMOVAL_REQ
+        if self.state == ST_MOTOR_STOPPED:
+            return E_MOTOR_STOPPED
+        if self.error_mode == "retry":
+            return E_UNRECOVERED_READ
+        data, ok = self.img.read(pos, STREAM_BLOCK)
+        got = STREAM_BLOCK if ok else max(0, min(STREAM_BLOCK, self.img.size - pos))
+        self.ai.enqueue(dtk_decode(self.dtk, data[:got]))
+        self.stream_blocks += 1
+        if got < STREAM_BLOCK:
+            return E_END_OF_USER_AREA
+        self.stream_pos = pos + STREAM_BLOCK
+        self.stream_left = (self.stream_left - STREAM_BLOCK) & 0xFFFFFFFF
+        if self.stream_left == 0:
+            if not self.stream_next_len:
+                self.playing = False        # the stream ended and nothing follows
+                self.log("  audio stream ended")
+                return 0
+            self.stream_pos, self.stream_left = self.stream_next, self.stream_next_len
+            self.log("  audio stream continues at %#x, %#x bytes" % (self.stream_pos, self.stream_left))
+        return 0
+
+    def stream_refill(self):
+        """ODEM's buffer pacing, run from the drive loop while a stream plays: fetch a block
+        when the buffer has room for one past the 0xE4 trigger level. Returns True if it did.
+        Unlike ODEM, the room is worked out without unsigned wrap-around (ODEM would fetch
+        without end if the FIFO ever held more than the buffer size), and a buffer size the
+        console set out of range (0xE4 answered 1) counts as the default, 10."""
+        q = self.ai.queued()
+        if q == 0:
+            self.stream_done = 1
+        if self.paused:                     # ODEM's Pause holds the stream's reads too
+            return False
+        if (self.audio_lo or 10) * STREAM_UNIT - q < self.audio_hi * STREAM_UNIT:
+            return False
+        e = self.stream_fetch()
+        if e in (E_MOTOR_STOPPED, E_UNRECOVERED_READ):
+            self.playing, self.stream_err = False, 0x311
+        elif e == E_END_OF_USER_AREA:
+            self.playing, self.stream_err = False, 0x563
+        elif e == E_MEDIUM_REMOVAL_REQ:
+            self.playing = False
+        if e:
+            self.log("  audio stream stopped: %06X %s" % (e, E_NAMES.get(e, ("",))[0]))
+        return True
 
     def c_disc_status(self, c):
         if any(c[1:4]):
@@ -2797,7 +3069,8 @@ def main():
     s = sub.add_parser("serve")
     s.add_argument("image")
     s.add_argument("--header", type=lambda v: int(v, 0), default=None,
-                   help="bytes to skip at file start (0x8000 = how DlfFile.dll reads .gcm/.rvm)")
+                   help="bytes to skip at file start (default: 0x8000 for a mastered .gcm/.rvm, "
+                        "0 for a raw image, worked out from where the disc header is)")
     s.add_argument("--disc-size", type=lambda v: int(v, 0),
                    help="report this disc size (zero-fill past end of file)")
     s.add_argument("--reset", action="store_true", help="pulse NDEV reset after loading")

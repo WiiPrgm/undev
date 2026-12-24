@@ -14,6 +14,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import undev as nt
@@ -26,6 +27,7 @@ class FakeDIBridge:
     bcdDevice = 0x0101
     bus = 1
     address = 7
+    AI_CAPACITY = 0x40000                       # the model's audio FIFO, in bytes
 
     def __init__(self):
         self.regs = {a: 0 for a in range(0, 0x20, 2)}
@@ -34,6 +36,8 @@ class FakeDIBridge:
         self.regs[nt.DI_FPGA_VER] = 4
         self.pending_resp = b""
         self.fifo = bytearray()
+        self.ai_sent = bytearray()                # everything written to the audio FIFO
+        self.ai_level = 0                         # bytes the console hasn't played yet
         self.ctrl_log = []
         self.eeprom = bytearray(0x2000)
         sn = struct.pack(">I", 0x12345678) + b"\x00" * 8
@@ -56,6 +60,11 @@ class FakeDIBridge:
         if ep == nt.EP_DIFIFO_OUT:
             self.fifo += data
             return len(data)
+        if ep == nt.EP_AIFIFO_OUT:
+            assert self.ai_level + len(data) <= self.AI_CAPACITY, "audio FIFO overrun"
+            self.ai_sent += data
+            self.ai_level += len(data)
+            return len(data)
         assert ep == nt.EP_CMD_OUT
         w0, w1, c0, c1 = struct.unpack_from("<4H", data, 0)
         addr = (w0 << 16) | w1
@@ -68,10 +77,14 @@ class FakeDIBridge:
                 a = addr + 2 * i
                 if a == nt.DI_STATUS:          # write-1-to-acknowledge
                     self.regs[a] |= w
+                elif a == nt.AI_FIFO_CTL:      # bit 0x80 is status; bit 2 low resets the FIFO
+                    self.regs[a] = w & ~0x80
+                    if not w & 0x04:
+                        self.ai_level = 0
                 else:
                     self.regs[a] = w
         else:
-            body = b"".join(struct.pack("<H", self.regs.get(addr + 2 * i, 0)) for i in range(count))
+            body = b"".join(struct.pack("<H", self.reg_value(addr + 2 * i)) for i in range(count))
             self.pending_resp = data[:8] + body + b"\xEF\xBE"
         return len(data)
 
@@ -91,7 +104,20 @@ class FakeDIBridge:
             wMaxPacketSize = 512
         return {(0, 0): [EP(), EP(), EP(), EP()]}
 
+    def reg_value(self, a):
+        if a == nt.AI_FIFO_CTL:                  # "room for a block" status bit
+            room = self.AI_CAPACITY - self.ai_level >= 0x1C000
+            return self.regs[a] | (0x80 if room else 0)
+        if a == nt.AI_FIFO_COUNT:
+            return self.ai_level // 8
+        return self.regs.get(a, 0)
+
     # --- console side helpers ---------------------------------------------
+    def ai_play(self, n):
+        """The console plays n bytes of streamed audio (only while the FIFO is enabled)."""
+        if not self.regs[nt.AI_FIFO_CTL] & 1:
+            self.ai_level = max(0, self.ai_level - n)
+
     def console_command(self, cmd12):
         for i in range(6):
             self.regs[2 * i] = struct.unpack_from("<H", cmd12, 2 * i)[0]
@@ -184,6 +210,9 @@ def main():
 
     test_drive_controls(tmp.name, disc)
     os.unlink(tmp.name)
+    test_dtk_decoder()
+    test_streaming()
+    test_gamecube_images()
     test_rpf()
     print("\nall mock checks passed")
 
@@ -312,6 +341,292 @@ def test_drive_controls(path, disc):
     print("error log:", errs[0])
     print("drive control checks passed")
 
+
+
+# --------------------------------------------------------------------------
+# DVD streaming audio
+# --------------------------------------------------------------------------
+def ref_sample(nib, hdr, st):
+    """The DTK sample formula as Dolphin writes it, kept separate from undev's version."""
+    h1, h2 = st
+    hist = {0: 0, 1: h1 * 0x3C, 2: h1 * 0x73 - h2 * 0x34, 3: h1 * 0x62 - h2 * 0x37}[(hdr >> 4) & 3]
+    hist = min(max((hist + 0x20) >> 6, -0x200000), 0x1FFFFF)
+    s16 = ((nib << 12) & 0xFFFF) - (0x10000 if nib & 8 else 0)
+    cur = ((s16 >> (hdr & 0xF)) << 6) + hist
+    st[:] = [cur, h1]
+    return min(max(cur >> 6, -0x8000), 0x7FFF)
+
+
+def ref_decode(data, L, R, nvals=0xE000):
+    out = []
+    for p in range(0, len(data), 32):
+        f = data[p:p + 32]
+        if len(f) < 4:
+            break
+        fr = []
+        for b in f[4:]:
+            fr += [ref_sample(b & 15, f[0], L), ref_sample(b >> 4, f[1], R)]
+        out += fr + [0] * (56 - len(fr))
+    out += [0] * (nvals - len(out))
+    return struct.pack("<%dh" % nvals, *out)
+
+
+def dtk_frames(n, seed):
+    """n random DTK frames with valid (repeated) headers."""
+    import random
+    rnd = random.Random(seed)
+    out = bytearray()
+    for _ in range(n):
+        hl, hr = rnd.randrange(0x40), rnd.randrange(0x40)
+        out += bytes([hl, hr, hl, hr]) + bytes(rnd.randrange(256) for _ in range(28))
+    return bytes(out)
+
+
+def dtk_encode(samples, hist):
+    """Smallest-error DTK frame for 28 samples of one channel: (header, nibbles)."""
+    best = None
+    for f in range(4):
+        c1, c2 = nt.DTK_COEFS[f]
+        for sh in range(13):
+            h1, h2 = hist
+            err, nibs = 0, []
+            for x in samples:
+                p = min(max((h1 * c1 + h2 * c2 + 32) >> 6, -0x200000), 0x1FFFFF)
+                n = max(-8, min(7, round(((x << 6) - p) * (1 << sh) / 262144.0)))
+                cur = (((n << 12) >> sh) << 6) + p
+                h2, h1 = h1, cur
+                err += (min(max(cur >> 6, -32768), 32767) - x) ** 2
+                nibs.append(n & 15)
+            if best is None or err < best[0]:
+                best = (err, (f << 4) | sh, nibs, [h1, h2])
+    hist[:] = best[3]
+    return best[1], best[2]
+
+
+def test_dtk_decoder():
+    import math
+    # random frames, two blocks in a row: the filter history carries over
+    a, b = dtk_frames(1024, 1), dtk_frames(1024, 2)
+    hist, L, R = [0, 0, 0, 0], [0, 0], [0, 0]
+    assert nt.dtk_decode(hist, a) == ref_decode(a, L, R)
+    assert nt.dtk_decode(hist, b) == ref_decode(b, L, R)
+    assert hist == [L[0], L[1], R[0], R[1]]
+    # a short read: the partial frame decodes, the rest is silence
+    hist, L, R = [0, 0, 0, 0], [0, 0], [0, 0]
+    pcm = nt.dtk_decode(hist, a[:110])
+    assert pcm == ref_decode(a[:110], L, R) and len(pcm) == 0x1C000
+    assert pcm[3 * 112 + 40:] == bytes(0x1C000 - 3 * 112 - 40), "past the data: silence"
+    # ODEM's quirk: a frame with mismatched header copies silences the rest of the block
+    bad = bytearray(a[:64 * 32])
+    bad[10 * 32 + 2] ^= 1
+    pcm = nt.dtk_decode([0, 0, 0, 0], bytes(bad))
+    assert pcm[:10 * 112] == ref_decode(bytes(bad[:320]), [0, 0], [0, 0])[:10 * 112]
+    assert pcm[10 * 112:] == bytes(0x1C000 - 10 * 112)
+    # a real signal: a 440 Hz / 660 Hz tone at 48 kHz survives encode + decode
+    n = 64 * 28
+    left = [int(12000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(n)]
+    right = [int(9000 * math.sin(2 * math.pi * 660 * i / 48000)) for i in range(n)]
+    hl_, hr_, stream = [0, 0], [0, 0], bytearray()
+    for k in range(0, n, 28):
+        fl, nl = dtk_encode(left[k:k + 28], hl_)
+        fr, nr = dtk_encode(right[k:k + 28], hr_)
+        stream += bytes([fl, fr, fl, fr]) + bytes(x | (y << 4) for x, y in zip(nl, nr))
+    out = struct.unpack("<%dh" % (2 * n), nt.dtk_decode([0, 0, 0, 0], bytes(stream), 2 * n))
+    for ch, want in ((0, left), (1, right)):
+        got = out[ch::2]
+        noise = sum((g - w) ** 2 for g, w in zip(got, want)) or 1
+        snr = 10 * math.log10(sum(w * w for w in want) / noise)
+        assert snr > 25, snr
+    t = time.perf_counter()
+    nt.dtk_decode([0, 0, 0, 0], a)
+    print("DTK decoder: matches the reference, ODEM's quirks kept, tone SNR > 25 dB, %.0f ms per block"
+          % ((time.perf_counter() - t) * 1000))
+
+
+def gc_disc(size=0x100000, stream=None, at=0x40000, streaming=1):
+    d = bytearray(size)
+    d[0:6] = b"GZZE01"
+    d[8], d[9] = streaming, 0                    # audio streaming on, default buffer size
+    d[0x1C:0x20] = b"\xC2\x33\x9F\x3D"        # GameCube magic
+    d[0x20:0x2D] = b"Stream sample"
+    fst = 0x2000
+    d[0x420:0x42C] = struct.pack(">III", 0x3000, fst, 24 + 11)
+    d[fst:fst + 24] = struct.pack(">IIIIII", 0x01000000, 0, 2, 0, at, len(stream or b""))
+    d[fst + 24:fst + 35] = b"stream.dtk\0"
+    if stream:
+        d[at:at + len(stream)] = stream
+    return d
+
+
+def test_streaming():
+    audio = dtk_frames(4 * 1024, 7)                 # 4 blocks of audio at 0x40000
+    disc = gc_disc(stream=audio)
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".gcm")
+    tmp.write(disc)
+    tmp.close()
+    img = nt.open_image(tmp.name)
+    assert img.header == 0, "a raw .gcm is served from byte 0"
+
+    fake = FakeDIBridge()
+    di = nt.DIBridge(fake)
+    di.open()
+    emu = nt.DriveEmulator(di, img, loaded=True, out=lambda *a: None)
+    emu.ai.WRITE_GAP = emu.ai.CHECK_GAP = 0          # no 0.5 s gaps in the test
+    emu.start()
+
+    def send(c, n=4):
+        fake.console_command(c); run_until_idle(emu)
+        return fake.take(n) if n else None
+
+    def e1(sub, off, length, extra=0):
+        return bytes([0xE1, sub, extra, 0]) + struct.pack(">II", off >> 2, length)
+
+    def e2(sub):
+        return bytes([0xE2, sub, 0, 0]) + bytes(8)
+
+    def e4(on, cfg):
+        return bytes([0xE4, on, 0, cfg]) + bytes(8)
+
+    def expect(blocks, hist):
+        return b"".join(nt.dtk_decode(hist, audio[b * 0x8000:(b + 1) * 0x8000]) for b in blocks)
+
+    fake.console_reset(); run_until_idle(emu)
+    assert send(e4(1, 0x0A)) == b"" and emu.last_error == nt.E_INVALID_COMMAND, "E4 needs a disc ID read first"
+    assert send(cmd(0xA8, 0, 0x20, 0x40), 32)[:6] == b"GZZE01"
+    send(e2(0), 0)
+    assert emu.last_error == nt.E_AUDIO_BUFFER_NOT_SET
+    assert send(e4(1, 0x03)) == b"\x00\x00\x00\x01", "buffer size 3 is out of range"
+    send(cmd(0xA8, 0, 0x20, 0x40), 32)
+    assert send(e4(1, 0x0A)) == bytes(4) and emu.audio_cfg and emu.audio_lo == 10 and emu.audio_hi == 1
+    send(e1(2, 0x40000, 0x20000), 0)
+    assert emu.last_error == nt.E_INVALID_AUDIO_CMD
+    send(e1(0, 0x40000, 0x20000, extra=1), 0)
+    assert emu.last_error == nt.E_INVALID_FIELD
+    send(e1(0, 0x100000, 0x8000), 0)
+    assert emu.last_error == nt.E_LBA_OUT_OF_RANGE and not emu.playing
+
+    # start: three blocks are decoded before the drive answers; two fit in the FIFO
+    hist = [0, 0, 0, 0]
+    fake.console_command(e1(0, 0x40000, 0x20000)); emu.poll_once()
+    assert fake.take(4) == bytes(4) and emu.playing and emu.stream_blocks == 3
+    assert fake.ai_sent == expect([0, 1], hist) and len(emu.ai.queue) == 1
+    assert not fake.regs[nt.AI_FIFO_CTL] & 1, "audio FIFO enabled after priming"
+    def once(c):                                     # one pass of the loop: no refill after it
+        fake.console_command(c); emu.poll_once()
+        return fake.take(4)
+    assert once(e2(0)) == bytes([0, 0, 0, 1]), "playing"
+    assert once(e2(1)) == struct.pack(">I", (0x40000 + 3 * 0x8000) >> 2), "current address"
+    assert once(e2(2)) == struct.pack(">I", 0x40000 >> 2) and once(e2(3)) == struct.pack(">I", 0x20000)
+    run_until_idle(emu)                              # tops the buffer up: 9 blocks by ODEM's count
+    assert 0xFC000 < fake.ai_level + 0xE000 * len(emu.ai.queue) <= 0xFC000 + 0xE000
+    # the console plays; the drive keeps the buffer topped up and loops the region
+    for _ in range(12):
+        fake.ai_play(0x1C000)
+        for _ in range(3):
+            emu.poll_once()
+    assert emu.playing and emu.stream_blocks > 8
+    played = len(fake.ai_sent) // 0x1C000
+    order = [b % 4 for b in range(played)]
+    assert fake.ai_sent == expect(order, [0, 0, 0, 0]), "PCM in disc order, looping"
+    print("streaming: primed 3 blocks, refilled to %d, region looped, PCM matches the disc" % emu.stream_blocks)
+
+    # "stop at the end": length 0 while playing -> answered without an error, ends after this pass
+    assert send(e1(0, 0, 0)) == bytes(4)
+    for _ in range(20):
+        fake.ai_play(0x1C000)
+        for _ in range(3):
+            emu.poll_once()
+        if not emu.playing:
+            break
+    assert not emu.playing and emu.stream_pos == 0x40000 + 0x20000 and send(e2(0))[3] == 0
+    print("streaming: 'stop at end' finishes the current pass, then stops")
+
+    # stop (E1 01): FIFO off and emptied
+    send(e1(0, 0x40000, 0x20000)); assert emu.playing
+    assert send(e1(1, 0, 0)) == bytes(4) and not emu.playing
+    assert fake.regs[nt.AI_FIFO_CTL] & 1 and not emu.ai.queue and fake.ai_level == 0
+
+    # a stream that runs off the end of the disc stops with 0x563 in the status
+    send(e1(0, 0x100000 - 0x20000, 0x40000))          # 4 blocks left on the disc
+    assert emu.last_error == 0 and not emu.playing and emu.stream_blocks
+    assert send(e2(0)) == bytes([0x05, 0x63, 0, 0])
+    # too close to the end to prime: E1 itself fails with "end of user area", as in ODEM
+    send(e1(0, 0x100000 - 0x10000, 0x20000), 0)
+    assert emu.last_error == nt.E_END_OF_USER_AREA and not emu.playing
+    # retry errors stop it with 0x311; E1 clears the status again
+    send(e1(0, 0x40000, 0x20000)); assert send(e2(0))[:2] == b"\0\0"
+    emu.set_error_mode("retry")
+    for _ in range(10):
+        fake.ai_play(0x1C000); emu.poll_once()
+    assert not emu.playing and send(e2(0))[:2] == b"\x03\x11"
+    emu.set_error_mode(None)
+    # pause holds the stream's reads
+    send(e1(0, 0x40000, 0x20000)); n = emu.stream_blocks
+    emu.set_paused(True)
+    for _ in range(5):
+        fake.ai_play(0x1C000); emu.poll_once()
+    assert emu.stream_blocks == n
+    emu.set_paused(False)
+    emu.poll_once()
+    assert emu.stream_blocks == n + 1
+    # Offset (D9) and a DI reset both stop it
+    fake.console_command(bytes([0xD9, 0, 0, 0]) + bytes(8)); run_until_idle(emu); fake.take(4)
+    assert not emu.playing and not emu.ai.queue
+    send(e1(0, 0x40000, 0x20000)); assert emu.playing
+    fake.console_reset(); run_until_idle(emu)
+    assert not emu.playing and not emu.audio_cfg and emu.audio_lo == 0
+    # opening the cover stops it on the next refill
+    send(cmd(0xA8, 0, 0x20, 0x40), 32); send(e4(1, 0x0A)); send(e1(0, 0x40000, 0x20000))
+    emu.cover_time = 0.01
+    emu.eject_load()
+    for _ in range(5):
+        fake.ai_play(0x1C000); emu.poll_once()
+    assert not emu.playing and emu.stream_err == 0
+    print("streaming: stop, end of disc (0x563), retry errors (0x311), pause, Offset, reset and eject")
+
+    # the writer's pacing: one block per 0.5 s once the FIFO is full
+    emu2 = nt.DriveEmulator(di, img, out=lambda *a: None)
+    w = emu2.ai
+    fake.ai_level, fake.ai_sent[:] = fake.AI_CAPACITY, b""
+    w.enqueue(b"x" * 0x1C000); w.enqueue(b"y" * 0x1C000)
+    assert len(w.queue) == 2 and not w.tick(100.0) and w.next == 100.01
+    fake.ai_level = 0
+    assert w.tick(100.01) and w.next == 100.51 and not w.tick(100.2) and w.tick(100.6)
+    assert fake.ai_sent == b"x" * 0x1C000 + b"y" * 0x1C000
+    os.unlink(tmp.name)
+    print("streaming checks passed")
+
+
+def test_gamecube_images():
+    from undevlib import library
+    from undevlib.discbuild import image_info
+    d = tempfile.mkdtemp()
+    disc = gc_disc(stream=dtk_frames(64, 3), streaming=1)
+    paths = {"raw.gcm": bytes(disc), "master.gcm": bytes(0x8000) + bytes(disc), "game.iso": bytes(disc),
+             "pc.iso": b"CD001" + bytes(0x9000), "noaudio.iso": bytes(gc_disc(streaming=0))}
+    for n, data in paths.items():
+        with open(os.path.join(d, n), "wb") as f:
+            f.write(data)
+    assert nt.open_image(os.path.join(d, "raw.gcm")).header == 0
+    assert nt.open_image(os.path.join(d, "master.gcm")).header == 0x8000
+    assert nt.open_image(os.path.join(d, "game.iso")).header == 0
+    for n in ("raw.gcm", "master.gcm", "game.iso"):
+        img = nt.open_image(os.path.join(d, n))
+        assert img.read(0, 6)[0] == b"GZZE01", n
+    found = sorted(os.path.basename(g["path"]) for g in library.scan(d)[0])
+    assert found == ["game.iso", "master.gcm", "noaudio.iso", "raw.gcm"], found
+    info = image_info(os.path.join(d, "master.gcm"))
+    assert info["gamecube"] and not info["wii"] and info["type"] == "GameCube master (.gcm)"
+    assert info["audio_streaming"] and info["stream_buffer"] == 10 and info["files"] == 1
+    assert not info["hashing"] and not info["encryption"] and not info.get("retail")
+    assert any("audio streaming" in n for n in info["notes"]) and any("0x8000" in n for n in info["notes"])
+    info = image_info(os.path.join(d, "raw.gcm"))
+    assert info["type"] == "GameCube disc (.gcm)" and any("Raw image" in n for n in info["notes"])
+    info = image_info(os.path.join(d, "noaudio.iso"))
+    assert not info["audio_streaming"] and not any("streaming" in n for n in info["notes"])
+    import shutil
+    shutil.rmtree(d)
+    print("GameCube images: raw and mastered .gcm, .iso, library listing, disc info")
 
 
 # --------------------------------------------------------------------------

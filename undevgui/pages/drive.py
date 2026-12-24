@@ -137,7 +137,7 @@ class DrivePage(Page):
         p = self.path()
         self.info, self.filemap = None, None
         if not p:
-            self.where.setText("Put discs (.rpf, .dlf, .rvm) in the games folder (%s), or use Browse…" % self.win.games_folder())
+            self.where.setText("Put discs (.rpf, .dlf, .rvm, .iso, .gcm) in the games folder (%s), or use Browse…" % self.win.games_folder())
             self.set_info([])
             self.refresh()
             return
@@ -152,9 +152,9 @@ class DrivePage(Page):
         fm = None
         try:
             img = undev.open_image(p)
-            pd = getattr(img, "part_data", None) or 0x840000
+            pd, sh = info.get("fs_base", 0x840000), info.get("fs_shift", 2)
             if info.get("files") is not None:
-                ents = read_fst(lambda o, n: img.read(pd + o, n)[0])[0]
+                ents = read_fst(lambda o, n: img.read(pd + o, n)[0], sh)[0]
                 lst = sorted((pd + off, size, "/".join(parts)) for parts, d, off, size in ents if not d)
                 fm = ([e[0] for e in lst], lst)
         except Exception:
@@ -180,6 +180,8 @@ class DrivePage(Page):
                                                                     info.get("title_id") or "?")))
             elif info.get("gamecube"):
                 rows.append(("Format", "GameCube disc"))
+                rows.append(("Audio streaming", "yes, buffer size %d" % info["stream_buffer"]
+                             if info.get("audio_streaming") else "no"))
             for n in info.get("notes", []):
                 rows.append(("Note", n))
             self.set_info(rows)
@@ -311,8 +313,9 @@ class DrivePage(Page):
         st = emu.cover_status()
         self.cover_lbl.setText("Cover: " + {"opening": "opening…", "closing": "closing…"}.get(st, st))
         self.eject_btn.setText("Load" if st in ("open", "opening") else "Eject")
+        extra = (" · paused" if emu.paused else "") + (" · streaming audio" if getattr(emu, "playing", False) else "")
         self.t_state.set("Serving", "%s · cover %s%s" % (emu.disc_name or os.path.basename(getattr(self, "serving_path", "")),
-                                                        st, " · paused" if emu.paused else ""), "ok")
+                                                        st, extra), "ok")
         if emu.last_read:
             off, ln = emu.last_read
             name = self._file_at(off)
